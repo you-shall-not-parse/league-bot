@@ -1,5 +1,21 @@
 # League bot
 
+## Python 3.14 setup on OVH
+
+In a fresh checkout, run as ubuntu with the service stopped. The bot and web
+server share one environment. packages.txt includes league_web/requirements.txt.
+
+```bash
+python3.14 -m venv venv
+venv/bin/python -m pip install --only-binary=:all: -r packages.txt
+venv/bin/python -m pip check
+venv/bin/python -c 'import discord, audioop, aiohttp, PIL; print(discord.__version__)'
+```
+
+Keep the existing service paths. Restore the private configuration and data,
+including the banned players HTML file, before starting the service. Only one
+instance should connect to Discord during the migration.
+
 Streamer requests for fixtures more than eight hours past kickoff are skipped
 during restart sync, rather than posted and immediately removed by cleanup.
 Temporary Discord fetch failures keep the existing request instead of re-pinging

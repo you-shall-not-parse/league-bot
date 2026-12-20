@@ -1,6 +1,6 @@
 # Public league website
 
-Run from the repository root (Python 3.10+):
+Run from the repository root (Python 3.14):
 
 ```powershell
 python -m pip install -r league_web/requirements.txt

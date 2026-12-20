@@ -153,7 +153,7 @@ class EventDisplayCog(commands.Cog):
         try:
             if not isinstance(self._thread_state, dict):
                 return
-            self._thread_state["updated_at"] = datetime.utcnow().isoformat()
+            self._thread_state["updated_at"] = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
             save_state(EVENTS_THREAD_STATE_PATH, self._thread_state)
         except Exception:
             logger.warning("Failed to persist events thread state.", exc_info=True)
@@ -256,7 +256,7 @@ class EventDisplayCog(commands.Cog):
             self._thread_state.setdefault("threads", {})[str(scheduled_event.id)] = {
                 "thread_id": thread.id,
                 "starter_message_id": starter_msg.id,
-                "created_at": datetime.utcnow().isoformat(),
+                "created_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             }
             logger.info(f"Created thread {thread.id} for event {scheduled_event.id}")
 
@@ -284,7 +284,7 @@ class EventDisplayCog(commands.Cog):
             state = {
                 "channel_id": EVENT_DISPLAY_CHANNEL_ID,
                 "message_id": self.display_message_id,
-                "updated_at": datetime.utcnow().isoformat(),
+                "updated_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             }
             save_state(EVENTS_DISPLAY_STATE_PATH, state)
         except Exception:
@@ -1187,7 +1187,7 @@ class EventDisplayCog(commands.Cog):
                     "user_count": event.user_count,
                     "creator_id": event.creator_id,
                     "url": str(event.url),
-                    "last_updated": datetime.utcnow().isoformat()
+                    "last_updated": datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
                 }
                 existing_data[str(event.id)] = event_data
             
@@ -1217,7 +1217,7 @@ class EventDisplayCog(commands.Cog):
         embed = discord.Embed(
             title=f"📅 Organised Fixtures",
             color=EMBED_COLOR,
-            timestamp=datetime.utcnow()
+            timestamp=datetime.now(timezone.utc)
         )
 
         now = datetime.now(timezone.utc)
