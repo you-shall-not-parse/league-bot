@@ -14,6 +14,8 @@ from discord.ext import tasks
 
 from cogs.streamercalendar import maybe_post_streamer_request, maybe_remove_streamer_request
 
+from cogs import mapspin
+from cogs.mapspin import MIDPOINTS_BY_MAP
 from data_paths import data_path
 from league_storage import load_state, save_state, load_scoreboard
 from fixture_store import mark_thread as ledger_mark_thread
@@ -74,38 +76,7 @@ WEEKLY_REMINDER_ROLE_IDS: tuple[int, ...] = (
 
 
 
-# Maps and midpoints (edit these lists)
-MAP_POOL: list[str] = [
-	"Carentan",
-	"Hurtgen Forest",
-	"Foy",
-	"St Marie Du Mont",
-	"St Mere Eglise",
-	"Utah Beach",
-	"Omaha Beach",
-	"Purple Heart Lane",
-	"Kursk",
-	"Kharkov",
-	"El Alamein",
-	"Mortain",
-]
-
-# Midpoints are per-map: each map must have exactly 3 midpoints.
-# Replace these placeholder strings with your real midpoint names for each map.
-MIDPOINTS_BY_MAP: dict[str, list[str]] = {
-	"Carentan": ["<Carentan mid 1>", "<Carentan mid 2>", "<Carentan mid 3>"],
-	"Hurtgen Forest": ["<Hurtgen mid 1>", "<Hurtgen mid 2>", "<Hurtgen mid 3>"],
-	"Foy": ["<Foy mid 1>", "<Foy mid 2>", "<Foy mid 3>"],
-	"St Marie Du Mont": ["<SMDM mid 1>", "<SMDM mid 2>", "<SMDM mid 3>"],
-	"St Mere Eglise": ["<SME mid 1>", "<SME mid 2>", "<SME mid 3>"],
-	"Utah Beach": ["<Utah mid 1>", "<Utah mid 2>", "<Utah mid 3>"],
-	"Omaha Beach": ["<Omaha mid 1>", "<Omaha mid 2>", "<Omaha mid 3>"],
-	"Purple Heart Lane": ["<PHL mid 1>", "<PHL mid 2>", "<PHL mid 3>"],
-	"Kursk": ["<Kursk mid 1>", "<Kursk mid 2>", "<Kursk mid 3>"],
-	"Kharkov": ["<Kharkov mid 1>", "<Kharkov mid 2>", "<Kharkov mid 3>"],
-	"El Alamein": ["<El Alamein mid 1>", "<El Alamein mid 2>", "<El Alamein mid 3>"],
-	"Mortain": ["<Mortain mid 1>", "<Mortain mid 2>", "<Mortain mid 3>"],
-}
+MAP_POOL = list(MIDPOINTS_BY_MAP)
 
 # Max map+mid rerolls ("mix-ups") per clan
 REROLL_LIMIT = 3
@@ -136,6 +107,11 @@ def _load_state() -> dict[str, Any]:
 	data = load_state(STATE_PATH)
 	data.setdefault("organiser_message", None)
 	data.setdefault("threads", {})
+	draws = load_state(mapspin.DRAW_PATH)
+	for key, raw in data["threads"].items():
+		if isinstance(raw, dict) and (draw := draws.get(str(raw.get("round_no")))):
+			raw["current_map"] = draw["map"]
+			raw["current_midpoint"] = draw["published"].get(key)
 	return data
 
 
@@ -228,7 +204,7 @@ def _other_clan(a: str, b: str, who: str) -> str:
 
 def _midpoints_for_map(map_name: str) -> list[str]:
 	mids = MIDPOINTS_BY_MAP.get(map_name)
-	if not isinstance(mids, list):
+	if not mids:
 		return []
 	if len(mids) != 3:
 		return []
@@ -984,8 +960,9 @@ def _initial_event_description(s: FixtureState) -> str:
 		lines.append(f"Team size: {s.agreed_team_size} vs {s.agreed_team_size}")
 	if s.agreed_streamer is not None:
 		lines.append(f"Streamer: {'Yes' if s.agreed_streamer else 'No'}")
-	if ENABLE_MAP_MIDPOINT and s.current_map and s.current_midpoint:
+	if s.current_map:
 		lines.append(f"Map: {s.current_map}")
+	if s.current_midpoint:
 		lines.append(f"Midpoint: {s.current_midpoint}")
 	lines.append(f"Thread: <#{s.thread_id}>")
 	return "\n".join(lines).strip()
@@ -1391,7 +1368,12 @@ def _fixture_embed(s: FixtureState) -> discord.Embed:
 	embed.add_field(name="Streamer", value=f"```\n{streamer_hist}\n```", inline=False)
 
 	# Map/midpoint (status + history)
-	if ENABLE_MAP_MIDPOINT:
+	if s.current_map:
+		value = s.current_map
+		if s.current_midpoint:
+			value += f" • {s.current_midpoint}"
+		embed.add_field(name="Round map", value=value, inline=False)
+	elif ENABLE_MAP_MIDPOINT:
 		rerolls_line = f"Map rerolls: {s.clan_a} {s.reroll_count_a}/{REROLL_LIMIT} • {s.clan_b} {s.reroll_count_b}/{REROLL_LIMIT}"
 		map_hist = _history_lines(s.map_history, kind="map")
 		embed.add_field(name="Map & Midpoint", value=f"```\n{rerolls_line}\n{map_hist}\n```", inline=False)
@@ -1620,6 +1602,7 @@ class CreateThreadButton(discord.ui.Button):
 
 		s = FixtureState(
 			thread_id=thread.id,
+			current_map=mapspin.round_draw(round_no).get("map"),
 			clan_a=requester_clan,
 			clan_b=opponent_clan,
 			round_no=round_no,
@@ -2274,9 +2257,83 @@ async def _refresh_thread(client: discord.Client, thread_id: int) -> None:
 # =============================
 
 
+def _round_threads(round_no: int) -> list[int]:
+	return [
+		int(key) for key, raw in _load_state()["threads"].items()
+		if isinstance(raw, dict) and raw.get("round_no") == round_no
+		and TEST_CLAN_NAME not in (raw.get("clan_a"), raw.get("clan_b"))
+	]
+
+
+async def _publish_midpoints(client: discord.Client, round_no: int) -> str:
+	draw = mapspin.round_draw(round_no)
+	if not draw:
+		return "No saved map for this round."
+	name = draw["map"]
+	posted = skipped = 0
+	failed = []
+	for thread_id in _round_threads(round_no):
+		key = str(thread_id)
+		if key in draw["published"]:
+			skipped += 1
+			continue
+		thread = await _get_thread_channel(client, thread_id)
+		if thread is None:
+			failed.append(f"<#{thread_id}>")
+			continue
+		if thread.guild.id != GUILD_ID or thread.archived or thread.locked:
+			skipped += 1
+			continue
+		mid = random.choice(MIDPOINTS_BY_MAP[name])
+		embed = discord.Embed(title=f"Round {round_no} • {name}", colour=0xFFCF77)
+		embed.add_field(name="Midpoint", value=f"**{mid}**")
+		try:
+			await thread.send(embed=embed)
+		except discord.HTTPException:
+			failed.append(thread.mention)
+			continue
+		draw["published"][key] = mid
+		mapspin.save_draw(round_no, draw)
+		posted += 1
+		await _refresh_thread(client, thread_id)
+	result = f"Round {round_no} • {name} — published to {posted} threads. Skipped {skipped} closed or already published."
+	if failed:
+		result += "\nCould not reach " + ", ".join(failed) + ". Run /mapspin again to retry."
+	return result
+
+
+class PublishMidpointsView(discord.ui.View):
+	def __init__(self, owner_id: int, round_no: int, lock: asyncio.Lock):
+		super().__init__(timeout=300)
+		self.owner_id = owner_id
+		self.round_no = round_no
+		self.lock = lock
+
+	async def interaction_check(self, interaction: discord.Interaction) -> bool:
+		return interaction.user.id == self.owner_id and interaction.user.guild_permissions.administrator
+
+	@discord.ui.button(label="Publish midpoints", style=discord.ButtonStyle.success)
+	async def publish(self, interaction: discord.Interaction, button: discord.ui.Button):
+		if self.is_finished():
+			return
+		self.stop()
+		await interaction.response.edit_message(content="Drawing midpoints for open fixtures…", view=None)
+		async with self.lock:
+			result = await _publish_midpoints(interaction.client, self.round_no)
+		await interaction.edit_original_response(content=result)
+
+	@discord.ui.button(label="Not now", style=discord.ButtonStyle.secondary)
+	async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+		if self.is_finished():
+			return
+		self.stop()
+		await interaction.response.edit_message(content="Map saved. Run /mapspin again to publish later.", view=None)
+
+
 class EventOrganiser(commands.Cog):
 	def __init__(self, bot: commands.Bot):
 		self.bot = bot
+		self._map_locks = {number: asyncio.Lock() for number in ROUND_WINDOWS}
 		self._lock = asyncio.Lock()
 		self._operation_draw_cache_task: Optional[asyncio.Task] = None
 		bot.add_view(OrganiserHomeView())
@@ -2444,6 +2501,73 @@ class EventOrganiser(commands.Cog):
 					await _auto_sync_event(self.bot, guild, thread_id)
 				except Exception:
 					continue
+
+	@app_commands.guilds(discord.Object(id=GUILD_ID))
+	@app_commands.guild_only()
+	@app_commands.default_permissions(administrator=True)
+	@app_commands.command(name="mapspintest", description="Preview a map and midpoint spin here without changing any fixtures")
+	async def mapspintest(self, interaction: discord.Interaction):
+		if not interaction.user.guild_permissions.administrator:
+			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
+			return
+		await interaction.response.defer()
+		try:
+			name, mid, animation, result = await asyncio.to_thread(mapspin.render_preview)
+		except OSError:
+			await interaction.edit_original_response(content="Could not load the map images or font.")
+			return
+		await interaction.edit_original_response(
+			content="**Test draw** • Map spin followed by midpoint spin",
+			attachments=[discord.File(animation, filename="test-draw.gif")],
+		)
+		await asyncio.sleep((2 * sum(mapspin.FRAME_MS) + mapspin.MAP_HOLD_MS) / 1000 + 2)
+		await interaction.edit_original_response(
+			content=f"**Test draw** • {name} • **{mid}**",
+			attachments=[discord.File(result, filename="test-result.png")],
+		)
+
+	@app_commands.guilds(discord.Object(id=GUILD_ID))
+	@app_commands.guild_only()
+	@app_commands.default_permissions(administrator=True)
+	@app_commands.command(name="mapspin", description="Draw the round map or publish midpoints for its open fixtures")
+	@app_commands.rename(round_no="round")
+	@app_commands.choices(round_no=[app_commands.Choice(name=f"Round {n}", value=n) for n in ROUND_WINDOWS])
+	async def mapspin_command(self, interaction: discord.Interaction, round_no: int):
+		if not interaction.user.guild_permissions.administrator:
+			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
+			return
+		lock = self._map_locks.get(round_no)
+		if lock is None or lock.locked():
+			await interaction.response.send_message("Round unavailable or draw already in progress.", ephemeral=True)
+			return
+		async with lock:
+			draw = mapspin.round_draw(round_no)
+			if not draw:
+				await interaction.response.defer()
+				try:
+					name, animation, result = await asyncio.to_thread(mapspin.render_spin, round_no)
+				except OSError:
+					await interaction.edit_original_response(content="Could not load the map images or font. No map was drawn.")
+					return
+				await interaction.edit_original_response(
+					content=f"Round {round_no} • Drawing the map…",
+					attachments=[discord.File(animation, filename="draw.gif")],
+				)
+				draw = {"map": name, "published": {}}
+				mapspin.save_draw(round_no, draw)
+				await asyncio.sleep(sum(mapspin.FRAME_MS) / 1000 + 1)
+				await interaction.edit_original_response(
+					content=f"Round {round_no} • **{name}**",
+					attachments=[discord.File(result, filename="map.png")],
+				)
+				send = interaction.followup.send
+			else:
+				send = interaction.response.send_message
+			await send(
+				f"Round {round_no} • **{draw['map']}** is saved. Draw and publish a random midpoint "
+				"for each open fixture thread? Previously published threads will be skipped.",
+				view=PublishMidpointsView(interaction.user.id, round_no, lock), ephemeral=True,
+			)
 
 	@app_commands.guilds(discord.Object(id=GUILD_ID))
 	@app_commands.guild_only()

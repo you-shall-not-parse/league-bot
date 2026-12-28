@@ -1,5 +1,22 @@
 # League bot
 
+## Round map draw
+
+Run `/mapspintest` as an administrator to preview both spins in one public
+message in the current channel. It saves nothing and contacts no other threads.
+
+Administrators can run `/mapspin round:1` in the announcement channel.
+The public reel selects one map for the round across both divisions.
+Only the spinner sees the prompt to draw a separate midpoint for each
+open, unlocked league fixture thread. Test Clan fixtures are skipped.
+Choose **Not now** to keep the map and defer the midpoint draws.
+
+Running the command again reopens the private prompt for the saved map.
+This covers late threads and failed deliveries while skipping successful posts.
+Draws are stored by season in the league database. Deploy the bundled
+[daytime images](https://github.com/MarechJ/hll_rcon_tool/tree/master/assets/hll/images/maps)
+in `data/maps` alongside the code even when using a separate `LEAGUE_DATA_DIR`.
+
 ## Python 3.14 setup on OVH
 
 In a fresh checkout, run as ubuntu with the service stopped. The bot and web
