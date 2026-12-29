@@ -7,6 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 from league_web.data import public_data
+from league_web.awards import period
 
 STATIC = Path(__file__).parent / "static"
 
@@ -28,8 +29,16 @@ async def index(request):
 
 
 async def snapshot(request):
+    params = request.query
+    window = None
+    if any(k in params for k in ('round', 'month', 'week')):
+        try:
+            window = period(month=params.get('month'), week=params.get('week'),
+                            round_no=int(params['round']) if 'round' in params else None)
+        except ValueError:
+            return web.json_response({"error": "Invalid leaderboard period."}, status=400)
     try:
-        payload = await asyncio.to_thread(public_data, request.app[DATA_DIR])
+        payload = await asyncio.to_thread(public_data, request.app[DATA_DIR], board_period=window)
     except Exception:
         logging.exception("Could not read league data")
         return web.json_response({"error": "League data is temporarily unavailable. Please retry."}, status=503)

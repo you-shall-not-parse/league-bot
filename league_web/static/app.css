@@ -237,3 +237,21 @@ td:last-child,.match-meta b{font:700 18px var(--condensed)}
   .match{grid-template-columns:minmax(0,1fr) auto}
 }
 @media(max-width:375px){.league-logo{display:none}.clan-logo{width:19px;height:19px}td,th{padding-inline:3px}.brand{font-size:18px}}
+
+/* Player awards */
+.board-controls{gap:12px;margin-top:18px}
+.board-controls .toggle{flex-wrap:wrap}
+.board-controls .toggle button{padding:9px 12px}
+.board-controls input[type=date],.board-controls input[type=month]{min-width:0;width:auto}
+.player-table th button{background:none;border:0;padding:6px 0;color:inherit;text-transform:uppercase;font-size:14px}
+.player-table th button:hover,.player-table th[aria-sort=ascending],.player-table th[aria-sort=descending]{color:var(--aqua)}
+.player-table td:nth-child(3){color:var(--ink)}
+.player-table td.ranked-value{color:var(--aqua);font-weight:600}
+.player-table :is(th,td):nth-child(2){position:sticky;left:0;background:#24182f;max-width:185px}
+.player-table td:last-child{font:600 13px Inter,sans-serif}
+@media(max-width:600px){
+  .board-controls .toggle{gap:4px}
+  .board-controls .toggle button{font-size:14px;padding:9px 8px}
+  .player-table :is(th,td){padding:10px 8px}
+  .player-table td:nth-child(2){min-width:94px;max-width:115px}
+}

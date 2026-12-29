@@ -1,5 +1,42 @@
 # League bot
 
+## Weekly league awards
+
+League admins and Discord administrators can use these commands in the league guild.
+Manual copies post in the invoking channel. They never mark a scheduled issue as sent.
+
+| Command | Result |
+| --- | --- |
+| `/diaryboard` | This week's imported matches |
+| `/diaryboard week:07/12/2026` | Week ending Sunday 13 December at 19:00 UK time |
+| `/diaryboard month:December 2026` | December's matches in the current season |
+| `/diaryboard round:2` | Confirmed fixtures in round 2 |
+| `/diaryboard season:3` | The configured season, currently 3 |
+| `/diaryboard page2:False page3:False` | Combat page alone. Either switch can be used with any period |
+| `/refreshratings` | Use this week's HLL Records attempt now |
+
+Weekly periods run from the preceding Sunday at 19:00 up to, but excluding,
+Sunday at 19:00 in Europe/London. Calendar months use local midnight. The export
+start time takes precedence, followed by end, agreed kickoff and confirmation.
+Round and season selections use the current season's global snapshot history.
+Weekly and monthly gains use the last snapshot in the period against the prior
+weekly close or the first recorded sample in the period. Unavailable results
+appear as dashes. KPM awards require three matches. Asterisks mark partial stats.
+
+On Sunday at 18:45 London time the bot requests ratings for unique 32-hex game
+IDs from confirmed season imports. Groups of up to 100 are batched ten per
+request. Only game IDs are sent. Attempts are recorded before sending, including
+failures. Check provider access if HLL Records returns 403. Viewing the site and
+making manual posters never call HLL Records. Back up league.db including its
+league_exports and league_ratings tables. Old rating history cannot be recreated.
+
+At 19:00 the bot posts the three pages in the existing league standings channel.
+Override with LEAGUE_DIARYBOARD_CHANNEL_ID if required. The bot needs View Channel,
+Send Messages and Attach Files. It skips empty weeks and can catch up for 24 hours.
+Deploy the three PNG templates under data/Season4image and the fonts under
+league_web/static/fonts alongside the code even when LEAGUE_DATA_DIR is set.
+The printed season follows SEASON_NUMBER. No season rollover is needed for a trial.
+
 ## Round map draw
 
 Run `/mapspintest` as an administrator to preview both spins in one public

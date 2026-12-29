@@ -1,0 +1,124 @@
+﻿import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from PIL import Image
+from cogs import league_diary as diary
+from cogs.league_posters import leaders, poster
+from league_web import ratings
+from league_web.awards import UK, period, rating
+from league_web.player_stats import leaderboard, parse_export, save_import, source_url
+
+
+class AwardsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / 'league.db'
+        self.pid = "abcdef12" * 4
+        self.fixture = dict(id="F1", status="confirmed", round=2, stats_url="https://example.org/games/19")
+        self.source = source_url(self.fixture["stats_url"])
+        self.player = dict(player_id=self.pid.upper(), player="Sample", kills=20, deaths=3,
+                           time_seconds=1200, support=200, combat=350, vehicles_destroyed=2, vehicle_kills=9,
+                           weapons={"155MM HOWITZER [M114]": 3, "QF 25-Pounder [QF 25-Pounder]": 2,
+                                    "122MM HOWITZER [M1938 (M-30)]": 1, "SATCHEL": 1,
+                                    "MK2 GRENADE": 2, "GRENADE LAUNCHER": 3, "M1 GARAND": 8})
+
+    def ingest(self):
+        result = dict(id=19, start="2026-12-08T20:00:00Z", end="2026-12-08T21:00:00Z", player_stats=[self.player])
+        rows, played, breakdown = parse_export(dict(result=result), self.source, extended=True)
+        save_import(self.db, self.source, rows, fixture_id="F1", played=played, breakdown=breakdown)
+
+    def board(self, **selection):
+        return leaderboard(self.root, [self.fixture], period(**selection))
+
+    def test_import_history_and_privacy(self):
+        self.ingest()
+        self.ingest()
+        save_import(self.db, self.source, error="HTTP 404")
+        self.fixture["stats_url"] = None
+        board = self.board(month="December 2026")
+        self.assertEqual(board["stale"], 1)
+        self.assertNotIn(self.pid, json.dumps(board).lower())
+        row = board['rows'][0]
+        self.assertEqual([row[k] for k in ('artillery_kills','satchel_kills','grenade_kills','vehicles_destroyed','vehicle_kills')],
+                         [6, 1, 2, 2, 9])
+        self.assertEqual(row['kills_per_minute'], 1)
+        self.assertEqual(leaders([row], "kills_per_minute"), [])
+        self.assertEqual(self.board(week="07/12/2026")["imported"], 1)
+        self.assertEqual(self.board(week="14/12/2026")["imported"], 0)
+        self.assertEqual(self.board(round_no=2)["imported"], 1)
+        self.assertEqual(self.board(round_no=1)["imported"], 0)
+        self.fixture["status"] = "disputed"
+        self.assertEqual(self.board(round_no=2)["imported"], 0)
+
+    def test_ratings_history(self):
+        self.ingest()
+        for d, rank, elo in [(6, 102, 1250), (13, 83, 1285), (20, 89, 1370)]:
+            when = datetime(2026, 12, d, 18, 45, tzinfo=UK)
+            week = when.date().isoformat()
+            self.assertTrue(ratings.claim(self.db, week))
+            ratings.store(self.db, week, when, {self.pid: dict(elo=elo, global_rank=rank)})
+        board = self.board(week="08/12/2026")
+        self.assertEqual(board["baseline"], "2026-12-06")
+        self.assertEqual(board['rows'][0]['rank_gain'], 19)
+        self.assertEqual(board['rows'][0]['elo_gain'], 35)
+        self.assertEqual(self.board(month='Dec 2026')['rows'][0]['elo_gain'], 120)
+        self.assertIsNone(rating({"hasSkillRating": False, "winImpact": 31})["impact"])
+
+    async def test_batched_once(self):
+        ids = [f"{n:032x}" for n in range(500)]
+        session = MagicMock()
+        def post(url, *, json, **kwargs):
+            self.assertEqual(len(json['rosters']), 5)
+            groups = {}
+            for name, roster in json['rosters'].items():
+                self.assertEqual(len(roster['unknown']), 100)
+                groups[name] = {'unknown': [dict(externalId=pid, hasSkillRating=True, overallRating=500)
+                                             for pid in reversed(roster['unknown'])]}
+            response = MagicMock()
+            response.__aenter__.return_value = SimpleNamespace(status=200, json=AsyncMock(return_value={'rosters':groups}))
+            return response
+        session.post.side_effect = post
+        with patch.object(ratings.aiohttp, 'ClientSession') as client:
+            client.return_value.__aenter__.return_value = session
+            now = datetime(2026, 12, 12, 10, tzinfo=UK)
+            await ratings.refresh(self.db, ids + [ids[0], "not-a-t17"], now)
+            await ratings.refresh(self.db, ids, now + timedelta(days=1))
+            session.post.assert_called_once()
+
+    async def test_failure_consumes_attempt(self):
+        now = datetime(2026,12,13,18,45,tzinfo=UK)
+        with patch.object(ratings, "fetch_ratings", AsyncMock(side_effect=ValueError("403"))) as fetch:
+            with self.assertRaises(ValueError):
+                await ratings.refresh(self.db, [self.pid], now)
+            await ratings.refresh(self.db, [self.pid], now)
+            fetch.assert_awaited_once()
+
+    def test_templates(self):
+        self.ingest()
+        board = self.board(round_no=2)
+        for page in (1,2,3):
+            with Image.open(poster(page, "Round 2", board)) as art:
+                self.assertEqual(art.size, (1122,1402) if page==3 else (1024,1536))
+
+    async def test_sunday_once_after_restart(self):
+        bot = MagicMock()
+        bot.get_channel.return_value.guild.id = diary.GUILD_ID
+        cog = diary.LeagueDiary(bot)
+        cog.refresh = AsyncMock(return_value="Saved")
+        now = datetime(2026, 12, 13, 18, 45, tzinfo=UK)
+        with patch.object(diary,"STATE",self.root/"issues"), patch.object(diary,"report",return_value={"imported":2}), patch.object(
+                diary,"send_board",AsyncMock(return_value=SimpleNamespace(id=42))) as send:
+            await cog.tick(now)
+            cog.refresh.assert_awaited_once()
+            send.assert_not_awaited()
+            await cog.tick(now+timedelta(minutes=15))
+            await diary.LeagueDiary(bot).tick(now+timedelta(hours=10))
+            send.assert_awaited_once()
+            self.assertEqual(send.call_args.args[1][0], "Week to 13 Dec 2026")

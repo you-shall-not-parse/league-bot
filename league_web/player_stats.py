@@ -15,6 +15,7 @@ import aiohttp
 from aiohttp.resolver import DefaultResolver
 from data_paths import data_path
 from league_storage import SEASON_KEY, connect
+from league_web.awards import TOTALS, details, instant
 
 
 def database(data_dir=None):
@@ -22,6 +23,9 @@ def database(data_dir=None):
 
 
 def schema(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS league_exports (
+        season TEXT, source TEXT, fixture_id TEXT, played TEXT, breakdown TEXT,
+        PRIMARY KEY(season,source))''')
     db.execute('''CREATE TABLE IF NOT EXISTS player_stat_imports (
         season TEXT NOT NULL, source TEXT NOT NULL, updated_at TEXT, attempted_at TEXT NOT NULL,
         error TEXT, PRIMARY KEY(season,source))''')
@@ -73,7 +77,7 @@ class PublicResolver(DefaultResolver):
         return records
 
 
-def parse_export(payload, source):
+def parse_export(payload, source, *, extended=False):
     if not isinstance(payload, dict):
         raise ValueError('Invalid stats export')
     if payload.get('failed') or payload.get('rosterComplete') is False:
@@ -87,11 +91,13 @@ def parse_export(payload, source):
     players = result.get('player_stats')
     if not isinstance(players, list) or not players:
         raise ValueError('No player stats available')
-    rows, seen = [], set()
+    rows, seen, breakdown = [], set(), {}
     for p in players:
         if not isinstance(p, dict):
             raise ValueError('Invalid player record')
-        identity = str(p.get('player_id') or '').strip()
+        identity = str(p.get('player_id') or p.get('t17_id') or '').strip()
+        if re.fullmatch('[0-9a-fA-F]{32}', identity):
+            identity = identity.lower()
         if not identity or identity in seen:
             raise ValueError('Missing or duplicate player ID')
         seen.add(identity)
@@ -99,6 +105,11 @@ def parse_export(payload, source):
         if any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in values):
             raise ValueError('Invalid player totals')
         rows.append((identity, str(p.get('player') or 'Unknown player'), *values))
+        if extended:
+            breakdown[identity] = details(p)
+    if extended:
+        played = instant(result.get('start')) or instant(result['end'])
+        return rows, played.isoformat() if played else None, breakdown
     return rows
 
 
@@ -111,7 +122,7 @@ async def fetch_export(session, source):
             body.extend(chunk)
             if len(body) > 8 * 1024 * 1024:
                 raise ValueError('Stats export is too large')
-        return parse_export(json.loads(body), source)
+        return parse_export(json.loads(body), source, extended=True)
 
 
 def eligible(fixtures):
@@ -130,7 +141,7 @@ def sources(fixtures):
     return result
 
 
-def save_import(path, source, rows=None, error=None):
+def save_import(path, source, rows=None, error=None, *, fixture_id=None, played=None, breakdown=None):
     now = datetime.now(timezone.utc).isoformat()
     with connect(path) as db:
         schema(db)
@@ -139,6 +150,18 @@ def save_import(path, source, rows=None, error=None):
             error=excluded.error, updated_at=COALESCE(excluded.updated_at,player_stat_imports.updated_at)''',
             (SEASON_KEY, source, now if rows is not None else None, now, error))
         if rows is not None:
+            if breakdown is not None:
+                previous = db.execute('SELECT played,breakdown FROM league_exports WHERE season=? AND source=?',
+                                      (SEASON_KEY, source)).fetchone()
+                if previous:
+                    # Some later exports omit weapon data. Keep the last known values.
+                    old = json.loads(previous['breakdown'])
+                    breakdown = {pid: {**old.get(pid, {}), **stats} for pid, stats in breakdown.items()}
+                    played = played or previous['played']
+                db.execute('UPDATE league_exports SET fixture_id=NULL WHERE season=? AND fixture_id=? AND source<>?',
+                           (SEASON_KEY, fixture_id, source))
+                db.execute('INSERT OR REPLACE INTO league_exports VALUES (?,?,?,?,?)',
+                           (SEASON_KEY, source, fixture_id, played, json.dumps(breakdown)))
             db.execute('DELETE FROM player_match_stats WHERE season=? AND source=?', (SEASON_KEY, source))
             db.executemany('INSERT INTO player_match_stats VALUES (?,?,?,?,?,?,?)',
                            [(SEASON_KEY, source, *r) for r in rows])
@@ -151,7 +174,12 @@ def imports(path):
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='player_stat_imports'").fetchone():
             return {}
-        return {r['source']: dict(r) for r in db.execute('SELECT * FROM player_stat_imports WHERE season=?', (SEASON_KEY,))}
+        saved = {r['source']: dict(r) for r in db.execute('SELECT * FROM player_stat_imports WHERE season=?', (SEASON_KEY,))}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='league_exports'").fetchone():
+            for r in db.execute('SELECT source,fixture_id,played FROM league_exports WHERE season=?', (SEASON_KEY,)):
+                if r['source'] in saved:
+                    saved[r['source']].update(dict(r))
+        return saved
 
 
 async def sync_once(data_dir, session, fixtures):
@@ -164,33 +192,70 @@ async def sync_once(data_dir, session, fixtures):
         previous = saved.get(source)
         if previous:
             age = (now - datetime.fromisoformat(previous['attempted_at'])).total_seconds()
-            if age < (900 if previous['error'] else 86400):
+            if age < (900 if previous['error'] else 86400) and ('played' in previous or previous['error']):
                 continue
         try:
-            rows = await fetch_export(session, source)
-            await asyncio.to_thread(save_import, path, source, rows)
+            rows, played, breakdown = await fetch_export(session, source)
+            await asyncio.to_thread(save_import, path, source, rows, fixture_id=fixture_ids[0],
+                                    played=played, breakdown=breakdown)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as exc:
             await asyncio.to_thread(save_import, path, source, error=str(exc)[:200])
             logging.warning('Player stats import failed for %s: %s', source, exc)
 
 
-def leaderboard(data_dir, fixtures):
+def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
+    from league_web.ratings import attach
     path = database(data_dir)
     saved = imports(path)
-    linked = sources(fixtures)
-    valid = [s for s, ids in linked.items() if len(ids) == 1 and saved.get(s, {}).get('updated_at')]
+    _, start, end, round_no = period or ("", None, None, None)
+    confirmed = eligible(fixtures)
+    linked = sources(confirmed)
+    archived = {r["fixture_id"]: src for src, r in saved.items() if r.get("fixture_id")}
+    for f in confirmed:
+        if not f.get("stats_url") and f["id"] in archived:
+            linked.setdefault(archived[f["id"]], []).append(f["id"])
+    by_id = {fid: src for src, ids in linked.items() for fid in ids}
+
+    def in_period(f):
+        if round_no is not None:
+            return f.get("round") == round_no
+        if start is None:
+            return True
+        played = instant(saved.get(by_id.get(f["id"]), {}).get("played")) or instant(f.get("scheduled_at")) or instant(f.get("confirmed_at"))
+        return bool(played and start <= played < end)
+
+    confirmed = [f for f in confirmed if in_period(f)]
+    selected = {f["id"] for f in confirmed}
+    valid = [s for s, ids in linked.items() if len(ids) == 1 and ids[0] in selected and saved.get(s, {}).get("updated_at")]
     totals = {}
     if valid:
         with closing(sqlite3.connect(path)) as db:
             db.row_factory = sqlite3.Row
-            # Latest successfully imported display name wins; identity remains the player ID.
             for source in sorted(valid, key=lambda s: saved[s]['updated_at']):
+                extra = {}
+                if 'played' in saved[source]:
+                    record = db.execute("SELECT breakdown FROM league_exports WHERE season=? AND source=?",
+                                        (SEASON_KEY, source)).fetchone()
+                    if record:
+                        extra = json.loads(record[0])
                 for r in db.execute('SELECT * FROM player_match_stats WHERE season=? AND source=?', (SEASON_KEY, source)):
-                    t = totals.setdefault(r['player_id'], dict(name=r['name'], kills=0, deaths=0, matches=0, seconds=0))
-                    t['name'] = r['name']
-                    for k in ('kills', 'deaths', 'seconds'):
+                    pid = r["player_id"]
+                    if re.fullmatch("[0-9a-fA-F]{32}", pid):
+                        pid = pid.lower()
+                    t = totals.setdefault(pid, dict(kills=0, deaths=0, matches=0, seconds=0, best_kills=0, coverage={}))
+                    t["name"] = r["name"]
+                    for k in ("kills", "deaths", "seconds"):
                         t[k] += r[k]
-                    t['matches'] += 1
+                    t["matches"] += 1
+                    t["best_kills"] = max(t["best_kills"], r["kills"])
+                    for key in TOTALS:
+                        value = extra.get(pid, {}).get(key)
+                        if value is not None:
+                            t[key] = t.get(key, 0) + value
+                            t["coverage"][key] = t["coverage"].get(key, 0) + 1
+    if roster_only:
+        return list(totals)
+    captured, baseline = attach(path, totals, start, end)
     rows = sorted(totals.values(), key=lambda r: (-r['kills'], r['name'].casefold()))
     last_kills, rank = None, 0
     for i, r in enumerate(rows, 1):
@@ -199,10 +264,10 @@ def leaderboard(data_dir, fixtures):
         last_kills = r['kills']
         r.update(rank=rank, kd=round(r['kills']/r['deaths'], 2) if r['deaths'] else None,
                  kills_per_match=round(r['kills']/r['matches'], 1))
-    confirmed = eligible(fixtures)
-    return dict(rows=rows, confirmed=len(confirmed), imported=len(valid),
+        r["kills_per_minute"] = r["kills"] * 60 / r["seconds"] if r["seconds"] else None
+    return dict(rows=rows, ratings_day=captured, baseline=baseline, confirmed=len(confirmed), imported=len(valid),
                 missing_links=sum(not f.get('stats_url') for f in confirmed),
-                duplicate_links=sum(len(ids) for ids in linked.values() if len(ids) > 1),
+                duplicate_links=sum(len(selected.intersection(ids)) for ids in linked.values() if len(ids) > 1),
                 stale=sum(bool(saved[s]['error']) for s in valid),
                 updated_at=max((saved[s]['updated_at'] for s in valid), default=None))
 
@@ -220,8 +285,8 @@ async def importer_context(app):
                 headers={'User-Agent': 'AlliedFrontLeagueStats/1.0'}, trust_env=False) as session:
             while True:
                 try:
-                    report = await asyncio.to_thread(public_data, app[DATA_DIR])
-                    await sync_once(app[DATA_DIR], session, report['fixtures'])
+                    fixtures = await asyncio.to_thread(public_data, app[DATA_DIR], fixtures_only=True)
+                    await sync_once(app[DATA_DIR], session, fixtures)
                 except Exception:
                     logging.exception('Player leaderboard sync failed; will retry')
                 await asyncio.sleep(300)

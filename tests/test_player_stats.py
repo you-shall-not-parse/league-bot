@@ -66,7 +66,7 @@ class PlayerStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((board['imported'], board['duplicate_links']), (0, 2))
 
     async def test_worker_caches_success_and_records_failure(self):
-        with patch('league_web.player_stats.fetch_export', new=AsyncMock(return_value=[('abc', 'Player', 5, 1, 600)])) as fetch:
+        with patch('league_web.player_stats.fetch_export', new=AsyncMock(return_value=([('abc', 'Player', 5, 1, 600)], None, {}))) as fetch:
             await sync_once(self.directory.name, None, [self.fixture])
             await sync_once(self.directory.name, None, [self.fixture])
             self.assertEqual(fetch.await_count, 1)

@@ -141,7 +141,12 @@ It does not modify production data.
 
 ## Player leaderboard
 
-Tab 06 ranks players by total kills from the stats links attached to confirmed
+Tab 06 includes searchable and sortable combat, specialist and HLL Records
+tables. The default is season kills. The /api/league endpoint also accepts one
+of week=07/12/2026, month=2026-12 or round=2. Only aggregate results and display
+names reach the player tables. Weapon breakdowns and T17 IDs remain internal.
+
+The player leaderboard uses the stats links attached to confirmed
 current-season fixtures. CRCON `/games/<id>` and Bifrost `/hll/<map>/<uuid>`
 (with or without `/crcon`) are supported. Player IDs join records across providers;
 display names are not used as identity. Tied kill totals share a rank.
@@ -158,6 +163,9 @@ Unsupported or unavailable links remain unimported. Failed refreshes retain the
 last successful totals and show a stale-data notice. Corrected links and revoked
 confirmations are excluded from totals immediately; repeated imports replace rows.
 One export linked to multiple fixtures is excluded until the links are corrected.
+A previously archived fixture can still use its saved totals if its URL disappears.
+The first successful refresh stores weapon counts, scores and the recorded match
+time in league_exports. Older kills remain available if that backfill fails.
 
 Each fixture currently supplies one stats link, covering one map. Multi-map match
 support requires storing a link for each map; the current coverage counts imported

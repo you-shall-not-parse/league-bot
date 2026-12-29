@@ -20,7 +20,7 @@ async function refresh() {
   busy = true;
   $('#refresh').disabled = true;
   try {
-    const response = await fetch('/api/league', {cache:'no-store', signal:AbortSignal.timeout(12000)});
+    const response = await fetch('/api/league' + (periodQuery ? '?' + periodQuery : ''), {cache:'no-store', signal:AbortSignal.timeout(12000)});
     if (!response.ok) throw new Error('unavailable');
     const incoming = await response.json();
     data = incoming;
@@ -90,12 +90,83 @@ function fixturesBody() {
   return calendarView ? calendar(fixtures) : matches(fixtures.filter(f=>!played(f)));
 }
 
+const boardGroups = {
+  Combat: {kills:'Kills', matches:'Matches', deaths:'Deaths', kd:'K/D', kills_per_match:'Kills / match', best_kills:'Best game', kills_per_minute:'KPM', combat:'Combat', support:'Support', offense:'Offense', defense:'Defense'},
+  Specialists: {artillery_kills:'Artillery', satchel_kills:'Satchels', grenade_kills:'Grenades', vehicles_destroyed:'Vehicles destroyed', vehicle_kills:'Kills from vehicles'},
+  'HLL Records': {hscore:'H-Score', elo:'Infantry ELO', global_rank:'Global rank', rank_gain:'Places gained', elo_gain:'ELO gain', impact:'Win impact'}
+};
+let group = 'Combat', order = 'kills', ascending = false, playerQuery = '', periodQuery = '';
 function playerLeaderboard() {
-  const board = data.player_leaderboard || {rows:[], imported:0, confirmed:0};
-  const coverage = `<p class="leaderboard-coverage" role="status">Stats imported for <strong>${board.imported} of ${board.confirmed}</strong> confirmed matches.${board.updated_at ? ` Last successful import: ${date(board.updated_at)} ${time(board.updated_at)} UTC.` : ''}</p>`;
-  const notes = `${board.missing_links ? `<p class="calendar-note">${board.missing_links} confirmed matches have no stats link.</p>` : ''}${board.duplicate_links ? `<p class="calendar-note">${board.duplicate_links} matches share a stats link and are excluded until corrected.</p>` : ''}${board.stale ? '<p class="calendar-note">Some stats servers could not be refreshed. Previously imported totals are included.</p>' : ''}`;
-  return heading('THE TOP KILLERS','Player Leaderboard','Total kills across imported, confirmed competition matches.') + coverage + notes +
-    (board.rows.length ? `<div class="table-wrap player-table"><table aria-label="Player kill leaderboard"><thead><tr><th scope="col">#</th><th scope="col">PLAYER</th><th scope="col">KILLS</th><th scope="col">MATCHES</th><th scope="col">DEATHS</th><th scope="col">K/D</th><th scope="col">KILLS / MATCH</th></tr></thead><tbody>${board.rows.map(r=>`<tr><td>${r.rank}</td><td>${escapeHTML(r.name)}</td><td><strong>${r.kills}</strong></td><td>${r.matches}</td><td>${r.deaths}</td><td>${r.kd === null ? '—' : r.kd.toFixed(2)}</td><td>${r.kills_per_match.toFixed(1)}</td></tr>`).join('')}</tbody></table></div>` : empty('No player stats imported yet. Confirmed matches with supported CRCON or Bifrost links are checked automatically.')) + '<p class="calendar-note">Equal kill totals share a rank. Kills exclude assists and teamkills. K/D is shown as a dash when there are no deaths. Each linked export covers one map; multi-map matches need all map exports before their totals are complete.</p>';
+  const board = data.player_leaderboard;
+  const groupButtons = Object.keys(boardGroups).map(key =>
+    `<button type="button" data-group="${key}" aria-pressed="${key===group}" class="${key===group?'selected':''}">${key}</button>`).join('');
+  const selected = new URLSearchParams(periodQuery);
+  const kind = selected.keys().next().value || 'season';
+  const value = selected.get(kind) || '';
+  const dates = kind==='round' ? `<select id="board-value" aria-label="Round">${data.rounds.map(r=>`<option value="${r.number}" ${String(r.number)===value?'selected':''}>Round ${r.number}</option>`).join('')}</select>` :
+    kind==='season' ? '' : `<input id="board-value" type="${kind==='week'?'date':'month'}" aria-label="Choose ${kind}" value="${kind==='week'?value.split('/').reverse().join('-'):value}">`;
+  const controls = `<div class="filters board-controls"><label>Period <select id="board-period">${['season','round','month','week'].map(k=>`<option value="${k}" ${kind===k?'selected':''}>${k[0].toUpperCase()+k.slice(1)}</option>`).join('')}</select></label>${dates}
+    <label>Player <input id="board-search" type="search" placeholder="Find a player" value="${escapeHTML(playerQuery)}"></label>
+    <div class="toggle">${groupButtons}</div></div>`;
+  const info = `<p class="leaderboard-coverage" role="status"><strong>${escapeHTML(board.period)}</strong> · Stats imported for <strong>${board.imported} of ${board.confirmed}</strong> confirmed matches. ${board.updated_at ? `Updated ${date(board.updated_at)} at ${time(board.updated_at)} UTC.` : ''}</p>`;
+  const notes = [board.stale && 'Some refreshes failed. Saved totals are included.', board.missing_links && `${board.missing_links} missing links.`,
+    board.duplicate_links && `${board.duplicate_links} fixtures excluded for duplicate links.`, kind==='week' && 'Weeks close Sunday at 19:00 UK time.',
+    group==='HLL Records' && (board.ratings_day ? `Global ratings on ${board.ratings_day}. ${board.baseline?'Changes since '+board.baseline+'.':'Gains require a second snapshot.'}` : 'No HLL Records snapshot for this period.'),
+    group==='Combat' && 'KPM uses total time played. Poster awards require three games for KPM.',
+    group==='Specialists' && 'Artillery includes howitzers and the QF 25-pounder. Vehicle destruction counts all vehicle types.'].filter(Boolean);
+  return heading('LEAGUE STATISTICS','Player Leaderboard','Explore confirmed matches and weekly global ratings.') + controls + info +
+    `<p class="calendar-note">${notes.join(' ')}</p><div id="board-results"></div><p class="calendar-note">Select a column to sort. Equal results share a rank. * Partial total. — No recorded value.</p>`;
+}
+
+function drawPlayers() {
+  const board = data.player_leaderboard;
+  const columns = Object.entries(boardGroups[group]);
+  const sorted = [...board.rows].sort((a,b)=>{
+    const x=a[order], y=b[order];
+    if (x==null || y==null) return Number(x==null)-Number(y==null);
+    return (ascending?x-y:y-x) || a.name.localeCompare(b.name);
+  });
+  let rank = 0;
+  const rows = sorted.map((r,i)=>{
+    if (!i || r[order]!==sorted[i-1][order]) rank=i+1;
+    if (!r.name.toLowerCase().includes(playerQuery.trim().toLowerCase())) return '';
+    const cells = columns.map(([key])=>{
+      const num=r[key], partial=(r.coverage?.[key]??r.matches)<r.matches;
+      const score = num==null?'—':num.toLocaleString('en-GB',{maximumFractionDigits:2,minimumFractionDigits:['kd','kills_per_minute'].includes(key)?2:0});
+      return `<td class="${order===key?'ranked-value':''}">${score}${partial?'*':''}</td>`;
+    });
+    return `<tr><td>${r[order]==null?'—':rank}</td><td>${escapeHTML(r.name)}</td>${cells.join('')}</tr>`;
+  }).join('');
+  const head = columns.map(([key,label])=>`<th scope="col" aria-sort="${order===key?(ascending?'ascending':'descending'):'none'}"><button data-sort="${key}">${label} ${order===key?(ascending?'↑':'↓'):''}</button></th>`).join('');
+  $('#board-results').innerHTML = rows ? `<div class="table-wrap player-table"><table aria-label="${group} leaderboard"><thead><tr><th>#</th><th>PLAYER</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>` : empty(board.rows.length?'No players match your search.':'No player stats imported for this period.');
+}
+
+function bindPlayers() {
+  drawPlayers();
+  $('#board-search').oninput = e=>{playerQuery=e.target.value; drawPlayers();};
+  document.querySelectorAll('[data-group]').forEach(b=>b.onclick=()=>{
+    group=b.dataset.group; order=Object.keys(boardGroups[group])[0]; ascending=false; render();
+  });
+  $('#board-results').onclick = e=>{
+    const key=e.target.closest('button')?.dataset.sort;
+    if (!key) return;
+    ascending=order===key?!ascending:key==='global_rank'; order=key;
+    drawPlayers();
+    document.querySelector(`[data-sort="${key}"]`).focus();
+  };
+  const change = async (kind,value)=>{
+    if (busy) { render(); return; }
+    const previous=periodQuery;
+    periodQuery=kind==='season'?'':new URLSearchParams({[kind]:kind==='week'?value.split('-').reverse().join('/'):value}).toString();
+    await refresh();
+    if (!$('#error').hidden) {periodQuery=previous;render();}
+  };
+  $('#board-period').onchange = e=>{
+    const kind=e.target.value;
+    const last=data.fixtures.filter(f=>f.status==='confirmed').map(f=>f.scheduled_at||f.confirmed_at).filter(Boolean).sort().at(-1) || data.updated_at;
+    change(kind,kind==='round'?String(data.rounds[0].number):last.slice(0,kind==='month'?7:10));
+  };
+  if ($('#board-value')) $('#board-value').onchange=e=>{if(e.target.value)change($('#board-period').value,e.target.value);};
 }
 
 function trophyRoom() {
@@ -149,7 +220,7 @@ function render() {
   document.querySelectorAll('.tabs a').forEach(a=>{const active = a.hash===`#${current}`;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   if (!data) return;
   if (current==='standings') $('#content').innerHTML=standings();
-  else if (current==='leaderboard') $('#content').innerHTML=playerLeaderboard();
+  else if (current==='leaderboard') { $('#content').innerHTML=playerLeaderboard(); bindPlayers(); }
   else if (current==='trophy-room') $('#content').innerHTML=trophyRoom();
   else if (current==='rulebook') $('#content').innerHTML=rulebook();
   else {

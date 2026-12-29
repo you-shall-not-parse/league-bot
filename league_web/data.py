@@ -12,7 +12,7 @@ from fixture_store import effective_status
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def public_data(data_dir=None, rulebook_path=None):
+def public_data(data_dir=None, rulebook_path=None, *, board_period=None, fixtures_only=False):
     directory = Path(data_dir).expanduser() if data_dir else Path(data_path("league.db")).parent
     db = directory / "league.db"
     if not db.exists():
@@ -68,6 +68,8 @@ def public_data(data_dir=None, rulebook_path=None):
             "confirmed_at": raw.get("score_confirmed_at") if confirmed else None,
             "stats_url": link if confirmed and link.startswith(("https://", "http://")) else None,
         })
+    if fixtures_only:
+        return fixtures
     divisions = []
     for name, clans in division_clans.items():
         rows = []
@@ -98,7 +100,8 @@ def public_data(data_dir=None, rulebook_path=None):
         rows.sort(key=lambda r: (r["maps_for"], r["difference"], r["w"], -r["l"], r["name"].lower()), reverse=True)
         divisions.append({"name": name, "rows": rows})
     from league_web.player_stats import leaderboard
-    player_board = leaderboard(directory, fixtures)
+    player_board = leaderboard(directory, fixtures, board_period)
+    player_board["period"] = board_period[0] if board_period else f"Season {season['number']}"
     rules = Path(rulebook_path) if rulebook_path else ROOT / "league_web" / "rulebook.json"
     return {
         "league_name": season["name"],
