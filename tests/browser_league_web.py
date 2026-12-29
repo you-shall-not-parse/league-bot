@@ -1,17 +1,26 @@
 """Optional browser smoke test: start the site, install Playwright, then run this file."""
 import asyncio
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from playwright.async_api import async_playwright, expect
 
 
 async def main(base_url="http://127.0.0.1:7030"):
-    output = Path(__file__).resolve().parents[1] / "league_web"
+    output = Path(tempfile.gettempdir()) / "allied-front-previews"
+    output.mkdir(exist_ok=True)
     async with async_playwright() as p:
         browser = await p.chromium.launch(channel="msedge", headless=True)
         page = await browser.new_page(viewport={"width": 1440, "height": 1100})
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        async def navigate(section):
+            if await page.locator('#nav-toggle').get_attribute('aria-expanded') == 'false':
+                await page.locator('#nav-toggle').click()
+            await page.locator(f'.tabs a[href="#{section}"]').click()
+            if page.viewport_size["width"] <= 1080:
+                await expect(page.locator('#nav-toggle')).to_have_attribute('aria-expanded', 'false')
+
         await page.goto(base_url, wait_until="networkidle")
         report = await (await page.request.get(base_url.rstrip("/") + "/api/league")).json()
         await page.locator("table").first.wait_for()
@@ -21,8 +30,13 @@ async def main(base_url="http://127.0.0.1:7030"):
         await page.wait_for_function("Array.from(document.querySelectorAll('.league-logo, .clan-logo')).every(img => img.complete && img.naturalWidth > 0)")
         for removed in ("SEASON 3", "Season 3", "PUBLIC LEAGUE BOARD", "COMMUNITY COMPETITION", "Follow the campaign.", "Independent community league"):
             await expect(page.locator("body")).not_to_contain_text(removed)
-        await page.screenshot(path=str(output / "preview-desktop.png"), full_page=True)
-        await page.locator('.tabs a[href="#fixtures"]').click()
+        await expect(page.locator('#nav-toggle')).to_have_attribute('aria-expanded', 'true')
+        await page.locator('#nav-toggle').click()
+        await expect(page.locator('#hub-nav')).to_have_attribute('inert', '')
+        await page.locator('#nav-toggle').click()
+        await page.evaluate('document.fonts.ready')
+        await page.screenshot(path=str(output / "preview-desktop.png"), full_page=True, animations="disabled")
+        await navigate('fixtures')
         upcoming = [f for f in report['fixtures'] if f['status'] not in
                     ('confirmed', 'disputed', 'score_submitted', 'played_awaiting_score')]
         await expect(page.locator('.tabs a[href="#results"] span')).to_have_text('Results')
@@ -45,7 +59,7 @@ async def main(base_url="http://127.0.0.1:7030"):
         label = await page.locator(".calendar-bar h3").inner_text()
         await page.locator("#next").click()
         await expect(page.locator(".calendar-bar h3")).not_to_have_text(label)
-        await page.locator('.tabs a[href="#results"]').click()
+        await navigate('results')
         results = [f for f in report["fixtures"] if f["division"] == "Allied Division" and f["round"] == 1
                    and "OFIN" in (f["a"], f["b"]) and f["status"] in ("confirmed", "disputed", "score_submitted", "played_awaiting_score")]
         if results:
@@ -55,16 +69,19 @@ async def main(base_url="http://127.0.0.1:7030"):
                     await expect(page.locator(".score")).to_contain_text(f'{result["score_a"]} : {result["score_b"]}')
         else:
             await expect(page.locator("#content")).to_contain_text("No played matches")
-        await page.locator('.tabs a[href="#rulebook"]').click()
-        await expect(page.locator("#content")).to_contain_text("not been published")
-        await page.locator('.tabs a[href="#leaderboard"]').click()
+        await navigate('rulebook')
+        if report['rulebook']['published']:
+            await expect(page.locator(".rulebook-poster img")).to_be_visible()
+        else:
+            await expect(page.locator("#content")).to_contain_text("not been published")
+        await navigate('leaderboard')
         await expect(page.locator('h2')).to_have_text('Player Leaderboard')
         board = report.get('player_leaderboard', {})
         if board.get('rows'):
             await expect(page.locator('.player-table tbody tr')).to_have_count(len(board['rows']))
             await expect(page.locator('.player-table tbody tr').first).to_contain_text(board['rows'][0]['name'])
             await expect(page.locator('.leaderboard-coverage')).to_contain_text(f"{board['imported']} of {board['confirmed']}")
-        await page.locator('.tabs a[href="#trophy-room"]').click()
+        await navigate('trophy-room')
         await expect(page.locator('.trophy-card')).to_have_count(3)
         await expect(page.locator('.trophy-card').first).to_contain_text('RMC')
         await expect(page.locator('.trophy-card').nth(1)).to_contain_text('HG')
@@ -78,16 +95,21 @@ async def main(base_url="http://127.0.0.1:7030"):
         await page.reload(wait_until='networkidle')
         await expect(page.locator('.trophy-card')).to_have_count(3)
         await page.set_viewport_size({"width": 390, "height": 844})
-        await page.locator('.tabs a[href="#standings"]').click()
+        await page.locator('#nav-toggle').click()
+        await expect(page.locator('#nav-shade')).to_be_visible()
+        await page.screenshot(path=str(output / "preview-menu.png"), animations="disabled")
+        await page.keyboard.press('Escape')
+        await expect(page.locator('#nav-shade')).to_be_hidden()
+        await navigate('standings')
         await expect(page.locator("table")).to_have_count(2)
-        await page.screenshot(path=str(output / "preview-mobile.png"), full_page=True)
+        await page.screenshot(path=str(output / "preview-mobile.png"), full_page=True, animations="disabled")
         assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         await expect(page.locator('#metrics')).to_have_count(0)
         await expect(page.locator('.hero .eyebrow')).to_have_count(0)
         await expect(page.locator('.brand small')).to_have_text('HELL LET LOOSE CONSOLE COMPETITION')
         for width in (390, 320):
             await page.set_viewport_size({"width": width, "height": 844})
-            await page.locator('.tabs a[href="#results"]').click()
+            await navigate('results')
             for card in await page.locator('.match-teams').all():
                 boxes = [await item.bounding_box() for item in await card.locator(':scope > span').all()]
                 centers = [b['y'] + b['height']/2 for b in boxes]
@@ -102,7 +124,7 @@ async def main(base_url="http://127.0.0.1:7030"):
                         '(images, src) => images.some(img => img.getAttribute("src") === src)',
                         report['clan_logos'][winner])
             await page.screenshot(path=str(output / f'preview-results-{width}.png'), full_page=True)
-            await page.locator('.tabs a[href="#fixtures"]').click()
+            await navigate('fixtures')
             await page.locator('#calendar-view').click()
             await page.locator('#today').click()
             assert await page.locator('.calendar').evaluate('(el) => el.scrollWidth <= el.clientWidth')
@@ -111,10 +133,10 @@ async def main(base_url="http://127.0.0.1:7030"):
                 await page.locator('.calendar-event').first.click()
                 await expect(page.locator('#calendar-detail .match')).to_have_count(len(dated))
             await page.screenshot(path=str(output / f'preview-calendar-{width}.png'), full_page=True)
-        await page.locator('.tabs a[href="#leaderboard"]').click()
+        await navigate('leaderboard')
         assert await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         await page.screenshot(path=str(output / 'preview-player-leaderboard-mobile.png'), full_page=True)
-        await page.locator('.tabs a[href="#standings"]').click()
+        await navigate('standings')
         await page.route("**/api/league", lambda route: route.fulfill(status=503, json={"error": "Unavailable"}))
         await page.locator("#refresh").click()
         await page.locator("#error").wait_for(state="visible")

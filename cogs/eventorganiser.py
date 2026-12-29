@@ -76,7 +76,7 @@ WEEKLY_REMINDER_ROLE_IDS: tuple[int, ...] = (
 
 
 
-MAP_POOL = list(MIDPOINTS_BY_MAP)
+MAP_POOL = mapspin.MAP_POOL
 
 # Max map+mid rerolls ("mix-ups") per clan
 REROLL_LIMIT = 3
@@ -2308,6 +2308,7 @@ class PublishMidpointsView(discord.ui.View):
 		self.owner_id = owner_id
 		self.round_no = round_no
 		self.lock = lock
+		self.draw_id = mapspin.round_draw(round_no).get("id")
 
 	async def interaction_check(self, interaction: discord.Interaction) -> bool:
 		return interaction.user.id == self.owner_id and interaction.user.guild_permissions.administrator
@@ -2319,7 +2320,10 @@ class PublishMidpointsView(discord.ui.View):
 		self.stop()
 		await interaction.response.edit_message(content="Drawing midpoints for open fixtures…", view=None)
 		async with self.lock:
-			result = await _publish_midpoints(interaction.client, self.round_no)
+			if mapspin.round_draw(self.round_no).get("id") != self.draw_id:
+				result = "This draw has been reset. Use /mapspin for the current draw."
+			else:
+				result = await _publish_midpoints(interaction.client, self.round_no)
 		await interaction.edit_original_response(content=result)
 
 	@discord.ui.button(label="Not now", style=discord.ButtonStyle.secondary)
@@ -2334,6 +2338,7 @@ class EventOrganiser(commands.Cog):
 	def __init__(self, bot: commands.Bot):
 		self.bot = bot
 		self._map_locks = {number: asyncio.Lock() for number in ROUND_WINDOWS}
+		self._last_preview = None
 		self._lock = asyncio.Lock()
 		self._operation_draw_cache_task: Optional[asyncio.Task] = None
 		bot.add_view(OrganiserHomeView())
@@ -2506,13 +2511,14 @@ class EventOrganiser(commands.Cog):
 	@app_commands.guild_only()
 	@app_commands.default_permissions(administrator=True)
 	@app_commands.command(name="mapspintest", description="Preview a map and midpoint spin here without changing any fixtures")
-	async def mapspintest(self, interaction: discord.Interaction):
+	@app_commands.describe(remove_last="Skip the last test winner for this spin")
+	async def mapspintest(self, interaction: discord.Interaction, remove_last: bool = False):
 		if not interaction.user.guild_permissions.administrator:
 			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
 			return
 		await interaction.response.defer()
 		try:
-			name, mid, animation, result = await asyncio.to_thread(mapspin.render_preview)
+			name, mid, animation, result = await asyncio.to_thread(mapspin.render_preview, self._last_preview if remove_last else None)
 		except OSError:
 			await interaction.edit_original_response(content="Could not load the map images or font.")
 			return
@@ -2520,6 +2526,7 @@ class EventOrganiser(commands.Cog):
 			content="**Test draw** • Map spin followed by midpoint spin",
 			attachments=[discord.File(animation, filename="test-draw.gif")],
 		)
+		self._last_preview = name
 		await asyncio.sleep((2 * sum(mapspin.FRAME_MS) + mapspin.MAP_HOLD_MS) / 1000 + 2)
 		await interaction.edit_original_response(
 			content=f"**Test draw** • {name} • **{mid}**",
@@ -2532,7 +2539,8 @@ class EventOrganiser(commands.Cog):
 	@app_commands.command(name="mapspin", description="Draw the round map or publish midpoints for its open fixtures")
 	@app_commands.rename(round_no="round")
 	@app_commands.choices(round_no=[app_commands.Choice(name=f"Round {n}", value=n) for n in ROUND_WINDOWS])
-	async def mapspin_command(self, interaction: discord.Interaction, round_no: int):
+	@app_commands.describe(remove_last="Exclude the last live winner from this draw, even after a round reset")
+	async def mapspin_command(self, interaction: discord.Interaction, round_no: int, remove_last: bool = False):
 		if not interaction.user.guild_permissions.administrator:
 			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
 			return
@@ -2545,7 +2553,8 @@ class EventOrganiser(commands.Cog):
 			if not draw:
 				await interaction.response.defer()
 				try:
-					name, animation, result = await asyncio.to_thread(mapspin.render_spin, round_no)
+					omit = mapspin.last_map() if remove_last else None
+					name, animation, result = await asyncio.to_thread(mapspin.render_spin, round_no, omit)
 				except OSError:
 					await interaction.edit_original_response(content="Could not load the map images or font. No map was drawn.")
 					return
@@ -2553,7 +2562,7 @@ class EventOrganiser(commands.Cog):
 					content=f"Round {round_no} • Drawing the map…",
 					attachments=[discord.File(animation, filename="draw.gif")],
 				)
-				draw = {"map": name, "published": {}}
+				draw = {"map": name, "published": {}, "id": str(interaction.id)}
 				mapspin.save_draw(round_no, draw)
 				await asyncio.sleep(sum(mapspin.FRAME_MS) / 1000 + 1)
 				await interaction.edit_original_response(
@@ -2565,9 +2574,39 @@ class EventOrganiser(commands.Cog):
 				send = interaction.response.send_message
 			await send(
 				f"Round {round_no} • **{draw['map']}** is saved. Draw and publish a random midpoint "
-				"for each open fixture thread? Previously published threads will be skipped.",
+				"for each open fixture thread? Previously published threads will be skipped. "
+				"To redraw, use /mapspinreset first.",
 				view=PublishMidpointsView(interaction.user.id, round_no, lock), ephemeral=True,
 			)
+
+	@app_commands.guilds(discord.Object(id=GUILD_ID))
+	@app_commands.guild_only()
+	@app_commands.default_permissions(administrator=True)
+	@app_commands.command(name="mapspinreset", description="Clear one round’s map and midpoint assignments so it can be drawn again")
+	@app_commands.rename(round_no="round")
+	@app_commands.choices(round_no=[app_commands.Choice(name=f"Round {n}", value=n) for n in ROUND_WINDOWS])
+	@app_commands.describe(confirm="Confirm reset. Previous announcements will remain in Discord.")
+	async def mapspinreset(self, interaction: discord.Interaction, round_no: int, confirm: bool):
+		if not interaction.user.guild_permissions.administrator:
+			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
+			return
+		lock = self._map_locks.get(round_no)
+		if not lock or lock.locked() or not confirm or not mapspin.round_draw(round_no):
+			await interaction.response.send_message("No reset performed. Choose a saved, idle round and confirm the reset.", ephemeral=True)
+			return
+		async with lock:
+			await interaction.response.defer(ephemeral=True)
+			state = _load_state()
+			for raw in state["threads"].values():
+				if isinstance(raw, dict) and raw.get("round_no") == round_no:
+					raw.update(current_map=None, current_midpoint=None)
+			_save_state(state)
+			mapspin.reset_draw(round_no)
+			for thread_id in _round_threads(round_no):
+				thread = await _get_thread_channel(interaction.client, thread_id)
+				if thread and thread.guild.id == GUILD_ID and not thread.archived and not thread.locked:
+					await _refresh_thread(interaction.client, thread_id)
+			await interaction.edit_original_response(content=f"Round {round_no} reset. Earlier announcements remain visible. Run /mapspin to redraw.")
 
 	@app_commands.guilds(discord.Object(id=GUILD_ID))
 	@app_commands.guild_only()

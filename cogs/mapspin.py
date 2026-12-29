@@ -37,12 +37,32 @@ MIDPOINTS_BY_MAP: dict[str, tuple[str, str, str]] = {
 }
 
 
+EXCLUDED = {"Stalingrad", "Driel", "Remagen", "Smolensk", "Tobruk", "El Alamein"}
+MAP_POOL = [name for name in MIDPOINTS_BY_MAP if name not in EXCLUDED]
+
+
+def last_map() -> str | None:
+    draws = load_state(DRAW_PATH)
+    # Older saves only have numbered rounds.
+    latest = max((int(k) for k in draws if k.isdigit()), default=0)
+    return draws.get("_last", draws.get(str(latest), {}).get("map"))
+
+
+def reset_draw(round_no: int) -> None:
+    draws = load_state(DRAW_PATH)
+    draws.setdefault("_last", last_map())
+    draws.pop(str(round_no), None)
+    save_state(DRAW_PATH, draws)
+
+
 def round_draw(round_no: int) -> dict:
     return load_state(DRAW_PATH).get(str(round_no), {})
 
 
 def save_draw(round_no: int, draw: dict) -> None:
     draws = load_state(DRAW_PATH)
+    if str(round_no) not in draws:
+        draws["_last"] = draw["map"]
     draws[str(round_no)] = draw
     save_state(DRAW_PATH, draws)
 
@@ -88,22 +108,22 @@ def _encode(frames: list[Image.Image], durations: list[int]) -> tuple[BytesIO, B
     return animation, result
 
 
-def _map_reel(heading: str) -> tuple[str, list[Image.Image]]:
-    names = random.sample(list(MIDPOINTS_BY_MAP), len(FRAME_MS) + 1)
+def _map_reel(heading: str, omit: str | None = None) -> tuple[str, list[Image.Image]]:
+    names = random.sample([name for name in MAP_POOL if name != omit], len(FRAME_MS) + 1)
     return names[-1], _frames(names, heading)
 
 
-def render_spin(round_no: int) -> tuple[str, BytesIO, BytesIO]:
-    name, frames = _map_reel(f"ROUND {round_no}")
+def render_spin(round_no: int, omit: str | None = None) -> tuple[str, BytesIO, BytesIO]:
+    name, frames = _map_reel(f"ROUND {round_no}", omit)
     return name, *_encode(frames, [*FRAME_MS, 2000])
 
 
 MAP_HOLD_MS = 1600
 
 
-def render_preview() -> tuple[str, str, BytesIO, BytesIO]:
+def render_preview(omit: str | None = None) -> tuple[str, str, BytesIO, BytesIO]:
     """Keep both draws in one GIF so a Discord edit can't interrupt the transition."""
-    name, frames = _map_reel("TEST")
+    name, frames = _map_reel("TEST", omit)
     choices = MIDPOINTS_BY_MAP[name]
     mids = [random.choice(choices)]
     for _ in FRAME_MS:

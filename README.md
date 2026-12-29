@@ -3,7 +3,15 @@
 ## Round map draw
 
 Run `/mapspintest` as an administrator to preview both spins in one public
-message in the current channel. It saves nothing and contacts no other threads.
+message in the current channel. It contacts no other threads. Use
+`remove_last:True` to skip the previous test winner until the bot restarts.
+
+Both spins exclude Stalingrad, Driel, Remagen, Smolensk, Tobruk and El Alamein.
+Lake Balaton is also absent. For a new live draw, use
+`/mapspin round:2 remove_last:True` to skip the last live winner for that spin.
+Use `/mapspinreset round:1 confirm:True` to clear one round before redrawing.
+Earlier Discord announcements remain visible. The last live winner is retained
+for the optional exclusion, independently of test draws.
 
 Administrators can run `/mapspin round:1` in the announcement channel.
 The public reel selects one map for the round across both divisions.

@@ -26,8 +26,10 @@ async function refresh() {
     data = incoming;
     $('#error').hidden = true;
     $('#sync').textContent = `${data.source === 'live' ? 'League data' : 'Configured schedule · live match data not connected'} · Updated ${time(data.updated_at)} UTC`;
+    $("#sync").dataset.state = data.source === "live" ? "live" : "waiting";
     render();
   } catch {
+    $('#sync').dataset.state = 'error';
     $('#error').hidden = false;
     $('#error').textContent = data ? 'Could not refresh. Showing the last successfully loaded report. Use Refresh to try again; if your entry challenge has expired, reload this page.' : 'The league report could not be loaded. Try Refresh, or reload this page to renew your entry challenge.';
     $('#sync').textContent = data ? 'Connection interrupted · report may be out of date' : 'League data unavailable';
@@ -59,7 +61,7 @@ function winnerArt(f) {
 
 function matches(fixtures) {
   if (!fixtures.length) return empty(view()==='results'?'No played matches match these filters. Confirmed scores will appear here after validation.':'No fixtures match these filters.');
-  return `<div class="match-list">${fixtures.map(f=>`<article class="match">${winnerArt(f)}<div class="match-meta"><b>ROUND ${f.round}</b>${escapeHTML(f.division)}</div><div class="match-teams">${clan(f.a)} <span class="${f.status==='confirmed'?'score':'versus'}">${f.status==='confirmed'?`${f.score_a ?? '–'} : ${f.score_b ?? '–'}`:'vs'}</span> ${clan(f.b)}</div><div class="match-meta">${f.scheduled_at?`<b>${date(f.scheduled_at)} · ${time(f.scheduled_at)} UTC</b>`:`<b>${date(f.window_start)} – ${date(f.window_end)}</b>Round window · kickoff TBC`}</div><div class="match-state">${labels[f.status]||'Date to be agreed'}${f.stats_url?`<a href="${escapeHTML(f.stats_url)}" target="_blank" rel="noopener noreferrer">Match stats ↗</a>`:''}</div></article>`).join('')}</div>`;
+  return `<div class="match-list">${fixtures.map(f=>`<article class="match">${winnerArt(f)}<div class="match-meta"><b>ROUND ${f.round}</b>${escapeHTML(f.division)}</div><div class="match-teams">${clan(f.a)} <span class="${f.status==='confirmed'?'score':'versus'}">${f.status==='confirmed'?`${f.score_a ?? '–'} : ${f.score_b ?? '–'}`:'vs'}</span> ${clan(f.b)}</div><div class="match-meta">${f.scheduled_at?`<b>${date(f.scheduled_at)} · ${time(f.scheduled_at)} UTC</b>`:`<b>${date(f.window_start)} – ${date(f.window_end)}</b>Round window · kickoff TBC`}</div><div class="match-state" data-status="${escapeHTML(f.status)}">${labels[f.status]||'Date to be agreed'}${f.stats_url?`<a href="${escapeHTML(f.stats_url)}" target="_blank" rel="noopener noreferrer">Match stats ↗</a>`:''}</div></article>`).join('')}</div>`;
 }
 
 function calendar(fixtures) {
@@ -153,7 +155,28 @@ function render() {
   }
 }
 
-window.addEventListener('hashchange',render);
+const desktop = matchMedia('(min-width: 1081px)');
+const menu = $('#hub-nav');
+const toggle = $('#nav-toggle');
+function setMenu(open) {
+  document.body.classList.toggle('nav-open', open);
+  toggle.setAttribute('aria-expanded', String(open));
+  menu.inert = !open;
+  $('#nav-shade').hidden = !open || desktop.matches;
+  $('main').inert = open && !desktop.matches;
+}
+setMenu(desktop.matches);
+desktop.addEventListener('change', () => setMenu(desktop.matches));
+toggle.onclick = () => setMenu(menu.inert);
+$('#nav-shade').onclick = () => { setMenu(false); toggle.focus(); };
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !menu.inert) { setMenu(false); toggle.focus(); }
+});
+document.querySelectorAll('.tabs a, .brand').forEach(link => link.addEventListener('click', () => {
+  if (!desktop.matches) { setMenu(false); toggle.focus(); }
+  window.scrollTo(0, 0);
+}));
+window.addEventListener('hashchange', render);
 $('#refresh').addEventListener('click',refresh);
 // Pause polling while a filter is being edited to preserve focus and selection.
 setInterval(()=>{if(!document.hidden && !['INPUT','SELECT'].includes(document.activeElement.tagName))refresh();},60000);
