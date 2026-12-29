@@ -168,16 +168,16 @@ def save_import(path, source, rows=None, error=None, *, fixture_id=None, played=
                            [(SEASON_KEY, source, *r) for r in rows])
 
 
-def imports(path):
+def imports(path, season_key=SEASON_KEY):
     if not path.exists():
         return {}
     with closing(sqlite3.connect(path)) as db:
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='player_stat_imports'").fetchone():
             return {}
-        saved = {r['source']: dict(r) for r in db.execute('SELECT * FROM player_stat_imports WHERE season=?', (SEASON_KEY,))}
+        saved = {r['source']: dict(r) for r in db.execute('SELECT * FROM player_stat_imports WHERE season=?', (season_key,))}
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='league_exports'").fetchone():
-            for r in db.execute('SELECT source,fixture_id,played FROM league_exports WHERE season=?', (SEASON_KEY,)):
+            for r in db.execute('SELECT source,fixture_id,played FROM league_exports WHERE season=?', (season_key,)):
                 if r['source'] in saved:
                     saved[r['source']].update(dict(r))
         return saved
@@ -204,10 +204,10 @@ async def sync_once(data_dir, session, fixtures):
             logging.warning('Player stats import failed for %s: %s', source, exc)
 
 
-def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
+def leaderboard(data_dir, fixtures, period=None, *, roster_only=False, season_key=SEASON_KEY):
     from league_web.ratings import attach
     path = database(data_dir)
-    saved = imports(path)
+    saved = imports(path, season_key)
     _, start, end, round_no = period or ("", None, None, None)
     confirmed = eligible(fixtures)
     linked = sources(confirmed)
@@ -237,10 +237,10 @@ def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
                 extra = {}
                 if 'played' in saved[source]:
                     record = db.execute("SELECT breakdown FROM league_exports WHERE season=? AND source=?",
-                                        (SEASON_KEY, source)).fetchone()
+                                        (season_key, source)).fetchone()
                     if record:
                         extra = json.loads(record[0])
-                for r in db.execute('SELECT * FROM player_match_stats WHERE season=? AND source=?', (SEASON_KEY, source)):
+                for r in db.execute('SELECT * FROM player_match_stats WHERE season=? AND source=?', (season_key, source)):
                     pid = r["player_id"]
                     if re.fullmatch("[0-9a-fA-F]{32}", pid):
                         pid = pid.lower()
@@ -264,7 +264,7 @@ def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
         leaders = sorted(counts, key=lambda pid: (-counts[pid], totals[pid]["name"].casefold(), pid))[:5]
         top_weapons.append(dict(name=name, kills=counts.total(), leaders=[
             dict(name=totals[pid]["name"], kills=counts[pid]) for pid in leaders]))
-    captured, baseline, status = attach(path, totals, start, end)
+    captured, baseline, status = attach(path, totals, start, end, season_key=season_key)
     rows = sorted(totals.values(), key=lambda r: (-r['kills'], r['name'].casefold()))
     last_kills, rank = None, 0
     for i, r in enumerate(rows, 1):

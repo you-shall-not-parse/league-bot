@@ -71,8 +71,9 @@ def poster(page, title, board):
         write(label, x, y, width-9, height*.70, font=heading, color=fg)
 
     write(title, 291 if page == 3 else 241, 129, 180 if page == 3 else 141, 13, font=heading)
-    if SEASON_NUMBER != 4:
-        ribbon(f"SEASON {SEASON_NUMBER}", 288 if page == 3 else 242, 110, 105, 16)
+    season = board.get("season_number", SEASON_NUMBER)
+    if season != 4:
+        ribbon(f"SEASON {season}", 288 if page == 3 else 242, 110, 105, 16)
     if page == 1 and title.startswith(("Week", "Round", "Season")):
         ribbon(("WEEKLY" if title.startswith("Week") else title.split()[0]) + " LEADERBOARDS", 240, 232, 376, 29)
     if page == 2:

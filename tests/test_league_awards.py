@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from PIL import Image
 from cogs import league_diary as diary
 from cogs.league_posters import leaders, poster
+from league_storage import connect
 from league_web import ratings
 from league_web.awards import UK, period, rating
 from league_web.player_stats import leaderboard, parse_export, save_import, source_url
@@ -127,20 +128,24 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(id=42, edit=AsyncMock())
         channel.send = AsyncMock(return_value=message)
         channel.fetch_message = AsyncMock(return_value=message)
-        with patch.object(diary, "PANEL_STATE", self.root / "panel"):
+        with patch.object(diary, "PANEL_STATE", self.root / "panel"), patch.object(diary, "database", return_value=self.db):
             for _ in range(2):
                 cog = diary.LeagueDiary(bot)
-                cog.panel = diary.PosterPanel()
+                cog.panel = diary.PosterPanel(diary.poster_seasons())
                 await cog.on_ready()
         channel.send.assert_awaited_once()
         channel.fetch_message.assert_awaited_once_with(42)
         message.edit.assert_awaited_once()
         self.assertTrue(cog.panel.is_persistent())
+        self.assertEqual(message.edit.call_args.kwargs["embed"].title, "Leaderboard downloads")
+        self.assertEqual([item.placeholder for item in cog.panel.children],
+                         ["Choose a season", "Choose a month", "Choose a round"])
         interaction = SimpleNamespace(channel_id=diary.DUMP_CHANNEL, guild_id=diary.GUILD_ID,
             user=SimpleNamespace(guild_permissions=SimpleNamespace(administrator=True)),
             response=AsyncMock(), followup=AsyncMock())
         self.assertTrue(await cog.panel.interaction_check(interaction))
         self.ingest()
+        cog.panel.season.values.append(cog.panel.season.options[0].value)
         with patch.object(diary, "report", return_value=self.board(round_no=2)):
             await cog.panel.season.callback(interaction)
         interaction.response.defer.assert_awaited_once_with(thinking=True)
@@ -148,6 +153,34 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.filename for f in files], [f"allied-front-{n}.png" for n in (1,2,3)])
         interaction.channel_id = 1
         self.assertFalse(await cog.panel.interaction_check(interaction))
+
+    async def test_archived_poster_menus(self):
+        self.ingest()
+        when = datetime(2026, 12, 13, 18, 45, tzinfo=UK)
+        ratings.claim(self.db, "2026-12-13")
+        ratings.store(self.db, "2026-12-13", when, {self.pid: dict(elo=1200)})
+        with connect(self.db) as db:
+            db.executescript("""
+                CREATE TABLE seasons(season_key,number,starts_on,ends_on);
+                INSERT INTO seasons VALUES ('archive',1,'2026-11-01','2026-12-31');
+                CREATE TABLE fixtures(fixture_id,season_key,round_no,score_status,agreed_datetime_utc,score_confirmed_at);
+                INSERT INTO fixtures VALUES ('F1','archive',8,'confirmed',NULL,NULL);
+                UPDATE league_exports SET season='archive';
+                UPDATE player_match_stats SET season='archive';
+                UPDATE player_stat_imports SET season='archive';
+                UPDATE league_ratings SET season='archive';
+            """)
+        with patch.object(diary, "database", return_value=self.db):
+            panel = diary.PosterPanel(diary.poster_seasons())
+            for menu in panel.children:
+                value = next(o.value for o in menu.options if o.value.startswith("archive:"))
+                menu.values.append(value)
+                with patch.object(diary, "post_copy") as post:
+                    await menu.callback(MagicMock())
+                self.assertEqual(post.call_args.kwargs["season_key"], "archive")
+                board = diary.report(post.call_args.args[1], season_key="archive")
+                self.assertEqual(board["rows"][0]["kills"], 20)
+                self.assertEqual(board["ratings_day"], "2026-12-13")
 
     async def test_sunday_once_after_restart(self):
         bot = MagicMock()

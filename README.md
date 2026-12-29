@@ -40,8 +40,9 @@ The printed season follows SEASON_NUMBER. No season rollover is needed for a tri
 ## Leaderboard downloads
 
 On startup the bot creates or refreshes a reusable panel in leaderboard-dump
-(`1587503028532158474`). League admins can post three downloadable PNGs for
-the season, this week, last week, this month or a chosen round. The panel uses
+(`1587503028532158474`). League admins can choose a season, month or round
+from any one of three dropdowns to post three downloadable PNGs. Archived
+seasons appear when they have saved exports for confirmed fixtures. The panel uses
 saved data and leaves scheduled Sunday posts and ratings requests unchanged.
 Give the bot permission to read message history, send messages, embed links
 and attach files in that channel.

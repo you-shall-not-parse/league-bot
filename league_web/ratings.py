@@ -102,7 +102,7 @@ async def refresh(path, players, now):
     return f"Saved {len(results)} ratings records. {len(players)-len(ids)} IDs were ineligible."
 
 
-def attach(path, totals, start, end):
+def attach(path, totals, start, end, *, season_key=SEASON_KEY):
     if not totals:
         return None, None, "No players in the selected period."
     eligible = sum(bool(re.fullmatch("[0-9a-fA-F]{32}", pid)) for pid in totals)
@@ -113,10 +113,10 @@ def attach(path, totals, start, end):
             return None, None, "Waiting for the first HLL Records refresh."
         error_column = "error" if has_error_column(db) else "NULL"
         attempt = db.execute(f"SELECT week,captured,{error_column} FROM league_ratings WHERE season=? ORDER BY week DESC LIMIT 1",
-                             (SEASON_KEY,)).fetchone()
+                             (season_key,)).fetchone()
         samples = [(datetime.fromisoformat(stamp), values) for stamp, values in db.execute(
             "SELECT captured,ratings FROM league_ratings WHERE season=? AND captured IS NOT NULL ORDER BY week",
-            (SEASON_KEY,))]
+            (season_key,))]
     valid = [(stamp, values) for stamp, values in samples if (not start or stamp >= start) and (not end or stamp < end)]
     pending = f"No result saved for the refresh due {attempt[0]}." if attempt and not attempt[1] else ""
     if pending and attempt[2]:

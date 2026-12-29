@@ -1,8 +1,10 @@
 ﻿"""Weekly Allied Front awards and on-demand copies."""
 import asyncio
-from datetime import datetime, timedelta, time
+from contextlib import closing
+from datetime import date, datetime, timedelta, time
 import logging
 import os
+import sqlite3
 
 import discord
 from discord import app_commands
@@ -24,9 +26,39 @@ DUMP_CHANNEL = 1587503028532158474
 PANEL_STATE = data_path("league_poster_panel")
 
 
-def report(window=None, *, roster=False):
-    fixtures = public_data(fixtures_only=True)
-    return leaderboard(None, fixtures, window, roster_only=roster)
+def poster_seasons():
+    """Include archived seasons only when they have saved match exports."""
+    active = (SEASON_KEY, SEASON_NUMBER, min(a for a, _ in ROUND_WINDOWS.values()),
+              max(b for _, b in ROUND_WINDOWS.values()), sorted(ROUND_WINDOWS))
+    seasons = [active]
+    path = database()
+    if not path.exists():
+        return seasons
+    with closing(sqlite3.connect(path)) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if {"seasons", "fixtures", "league_exports"} <= tables:
+            for key, number, start, end, rounds in db.execute("""
+                    SELECT s.season_key, s.number, s.starts_on, s.ends_on, GROUP_CONCAT(DISTINCT f.round_no)
+                    FROM seasons s JOIN fixtures f ON f.season_key=s.season_key
+                    JOIN league_exports e ON e.season=s.season_key AND e.fixture_id=f.fixture_id
+                    WHERE s.season_key<>? AND f.score_status='confirmed'
+                    GROUP BY s.season_key ORDER BY s.starts_on DESC LIMIT 24""", (SEASON_KEY,)):
+                seasons.append((key, number, date.fromisoformat(start), date.fromisoformat(end),
+                                sorted(map(int, rounds.split(",")))))
+    return seasons
+
+
+def report(window=None, *, roster=False, season_key=SEASON_KEY):
+    if season_key == SEASON_KEY:
+        fixtures = public_data(fixtures_only=True)
+    else:
+        with closing(sqlite3.connect(database())) as db:
+            db.row_factory = sqlite3.Row
+            fixtures = [dict(row) for row in db.execute("""
+                SELECT fixture_id AS id, round_no AS round, score_status AS status,
+                       agreed_datetime_utc AS scheduled_at, score_confirmed_at AS confirmed_at
+                FROM fixtures WHERE season_key=? AND score_status='confirmed'""", (season_key,))]
+    return leaderboard(database().parent, fixtures, window, roster_only=roster, season_key=season_key)
 
 
 async def send_board(send, window, board, page2=True, page3=True):
@@ -62,10 +94,11 @@ async def send_board(send, window, board, page2=True, page3=True):
             file.close()
 
 
-async def post_copy(interaction, window, page2=True, page3=True):
+async def post_copy(interaction, window, page2=True, page3=True, *, season_key=SEASON_KEY, number=SEASON_NUMBER):
     await interaction.response.defer(thinking=True)
     try:
-        board = await asyncio.to_thread(report, window)
+        board = await asyncio.to_thread(report, window, season_key=season_key)
+        board["season_number"] = number
         if not board["imported"]:
             return await interaction.edit_original_response(content=f"No confirmed matches imported for {window[0]}.")
         await send_board(interaction.followup.send, window, board, page2, page3)
@@ -75,10 +108,27 @@ async def post_copy(interaction, window, page2=True, page3=True):
 
 
 class PosterPanel(discord.ui.View):
-    def __init__(self):
+    def __init__(self, seasons):
         super().__init__(timeout=None)
-        self.by_round.options = [discord.SelectOption(label=f"Round {n}", value=str(n)) for n in ROUND_WINDOWS]
         self.busy = asyncio.Lock()
+        self.choices = {}
+
+        def add(menu, value, label, window):
+            if len(menu.options) < 25:
+                menu.add_option(label=label, value=value)
+                self.choices[value] = (key, number, window)
+
+        for key, number, start, end, rounds in seasons:
+            title = f"Season {number}"
+            add(self.season, f"{key}:season", title, (title, None, None, None))
+            month = end.replace(day=1)
+            while month >= start.replace(day=1) and len(self.month.options) < 25:
+                add(self.month, f"{key}:{month:%Y-%m}", f"{month:%B %Y} · {title}",
+                    period(month=month.strftime("%Y-%m")))
+                month = (month - timedelta(days=1)).replace(day=1)
+            for n in rounds:
+                label = f"Round {n} · {title}"
+                add(self.by_round, f"{key}:r{n}", label, (label, None, None, n))
 
     async def interaction_check(self, interaction):
         if (interaction.guild_id == GUILD_ID and interaction.channel_id == DUMP_CHANNEL
@@ -87,31 +137,27 @@ class PosterPanel(discord.ui.View):
         await interaction.response.send_message("League admins only in leaderboard-dump.", ephemeral=True)
         return False
 
-    async def generate(self, interaction, window):
+    async def generate(self, interaction, select):
+        choice = self.choices.get(select.values[0])
+        if not choice:
+            return await interaction.response.send_message("That period is no longer available.", ephemeral=True)
+        key, number, window = choice
         if self.busy.locked():
             return await interaction.response.send_message("A poster set is already rendering.", ephemeral=True)
         async with self.busy:
-            await post_copy(interaction, window)
+            await post_copy(interaction, window, season_key=key, number=number)
 
-    @discord.ui.button(label="Season posters", style=discord.ButtonStyle.primary, custom_id="league:posters:season")
-    async def season(self, interaction, button):
-        await self.generate(interaction, period(season=SEASON_NUMBER))
+    @discord.ui.select(placeholder="Choose a season", custom_id="league:posters:season", row=0)
+    async def season(self, interaction, select):
+        await self.generate(interaction, select)
 
-    @discord.ui.button(label="This week", custom_id="league:posters:week")
-    async def week(self, interaction, button):
-        await self.generate(interaction, period())
+    @discord.ui.select(placeholder="Choose a month", custom_id="league:posters:month", row=1)
+    async def month(self, interaction, select):
+        await self.generate(interaction, select)
 
-    @discord.ui.button(label="Last week", custom_id="league:posters:last")
-    async def last_week(self, interaction, button):
-        await self.generate(interaction, period(now=datetime.now(UK) - timedelta(days=7)))
-
-    @discord.ui.button(label="This month", custom_id="league:posters:month")
-    async def month(self, interaction, button):
-        await self.generate(interaction, period(month=datetime.now(UK).strftime("%Y-%m")))
-
-    @discord.ui.select(placeholder="Download a round’s posters", custom_id="league:posters:round", row=1)
+    @discord.ui.select(placeholder="Choose a round", custom_id="league:posters:round", row=2)
     async def by_round(self, interaction, select):
-        await self.generate(interaction, period(round_no=int(select.values[0])))
+        await self.generate(interaction, select)
 
 
 class LeagueDiary(commands.Cog):
@@ -122,7 +168,7 @@ class LeagueDiary(commands.Cog):
         self.panel_lock = asyncio.Lock()
 
     async def cog_load(self):
-        self.panel = PosterPanel()
+        self.panel = PosterPanel(await asyncio.to_thread(poster_seasons))
         self.bot.add_view(self.panel)
         self.weekly.start()
 
@@ -136,10 +182,9 @@ class LeagueDiary(commands.Cog):
             channel = self.bot.get_channel(DUMP_CHANNEL) or await self.bot.fetch_channel(DUMP_CHANNEL)
             if channel.guild.id != GUILD_ID:
                 raise ValueError("Leaderboard dump is outside the league guild")
-            embed = discord.Embed(title=f"Season {SEASON_NUMBER} • Leaderboard downloads", colour=0x36DDE0,
-                                  description="Choose a period to post three downloadable PNGs here.\n"
-                                              "Combat • HLL Records • Specialist Awards\n"
-                                              "Uses saved stats and leaves the Sunday post unchanged.")
+            embed = discord.Embed(title="Leaderboard downloads", colour=0x36DDE0,
+                                  description="Choose a season, month or round from any one menu to post three PNGs here.\n"
+                                              "Combat • HLL Records • Specialist Awards")
             message_id = load_state(PANEL_STATE).get("message_id")
             if message_id:
                 try:
