@@ -45,6 +45,10 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
         board = self.board(month="December 2026")
         self.assertEqual(board["stale"], 1)
         self.assertNotIn(self.pid, json.dumps(board).lower())
+        self.assertEqual(board['weapon_kills'],20)
+        self.assertEqual(len(board['top_weapons']), 5)
+        self.assertEqual(board['top_weapons'][0], dict(name='M1 GARAND',kills=8,leaders=[dict(name='Sample',kills=8)]))
+        self.assertIn('first', board['ratings_status'])
         row = board['rows'][0]
         self.assertEqual([row[k] for k in ('artillery_kills','satchel_kills','grenade_kills','vehicles_destroyed','vehicle_kills')],
                          [6, 1, 2, 2, 9])
@@ -63,11 +67,12 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
             when = datetime(2026, 12, d, 18, 45, tzinfo=UK)
             week = when.date().isoformat()
             self.assertTrue(ratings.claim(self.db, week))
-            ratings.store(self.db, week, when, {self.pid: dict(elo=elo, global_rank=rank)})
+            ratings.store(self.db, week, when, {self.pid: dict(elo=elo, global_rank=rank, hscore=1000+d)})
         board = self.board(week="08/12/2026")
         self.assertEqual(board["baseline"], "2026-12-06")
         self.assertEqual(board['rows'][0]['rank_gain'], 19)
         self.assertEqual(board['rows'][0]['elo_gain'], 35)
+        self.assertEqual(board['rows'][0]['hscore_gain'], 7)
         self.assertEqual(self.board(month='Dec 2026')['rows'][0]['elo_gain'], 120)
         self.assertIsNone(rating({"hasSkillRating": False, "winImpact": 31})["impact"])
 
@@ -99,10 +104,13 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_consumes_attempt(self):
         now = datetime(2026,12,13,18,45,tzinfo=UK)
-        with patch.object(ratings, "fetch_ratings", AsyncMock(side_effect=ValueError("403"))) as fetch:
+        self.ingest()
+        with patch.object(ratings, "fetch_ratings", AsyncMock(side_effect=ValueError("HLL Records returned HTTP 403"))) as fetch:
             with self.assertRaises(ValueError):
                 await ratings.refresh(self.db, [self.pid], now)
-            await ratings.refresh(self.db, [self.pid], now)
+            message = await ratings.refresh(self.db, [self.pid], now)
+            self.assertIn("HTTP 403", message)
+            self.assertIn("HTTP 403", self.board(month="Dec 2026")["ratings_status"])
             fetch.assert_awaited_once()
 
     def test_templates(self):

@@ -91,11 +91,40 @@ function fixturesBody() {
 }
 
 const boardGroups = {
-  Combat: {kills:'Kills', matches:'Matches', deaths:'Deaths', kd:'K/D', kills_per_match:'Kills / match', best_kills:'Best game', kills_per_minute:'KPM', combat:'Combat', support:'Support', offense:'Offense', defense:'Defense'},
+  Combat: {kills:'Kills', matches:'Matches played', deaths:'Deaths', kd:'K/D', kills_per_match:'Kills / match', best_kills:'Best game', kills_per_minute:'KPM', combat:'Combat', support:'Support', offense:'Offense', defense:'Defense'},
   Specialists: {artillery_kills:'Artillery', satchel_kills:'Satchels', grenade_kills:'Grenades', vehicles_destroyed:'Vehicles destroyed', vehicle_kills:'Kills from vehicles'},
-  'HLL Records': {hscore:'H-Score', elo:'Infantry ELO', global_rank:'Global rank', rank_gain:'Places gained', elo_gain:'ELO gain', impact:'Win impact'}
+  'HLL Records': {hscore:'H-Score', hscore_gain:'H-Score gain', elo:'Infantry ELO', global_rank:'Global rank', rank_gain:'Places gained', elo_gain:'ELO gain', impact:'Win impact'}
 };
 let group = 'Combat', order = 'kills', ascending = false, playerQuery = '', periodQuery = '';
+function awardTiles(board) {
+  if (!board.rows.length || group==='Specialists') return '';
+  const number = n=>n.toLocaleString('en-GB',{maximumFractionDigits:2});
+  const leaders = key=>board.rows.filter(r=>r[key]>0)
+    .sort((a,b)=>b[key]-a[key] || a.name.localeCompare(b.name)).slice(0,5);
+  function card(title,rows,key,kicker='',gain=false) {
+    const items = rows.map(r=>`<li><button type="button" data-player="${escapeHTML(r.name)}" title="${escapeHTML(r.name)}">${escapeHTML(r.name)}</button>
+      <strong>${gain?'+':''}${number(r[key])}</strong></li>`).join('');
+    const blank = !board.ratings_day?'Awaiting ratings':!board.baseline?'Awaiting a second snapshot':'No gains recorded';
+    return `<article class="award-card">${kicker?`<small>${kicker}</small>`:''}<h4>${escapeHTML(title)}</h4>
+      ${items?`<ol>${items}</ol>`:`<p>${blank}</p>`}</article>`;
+  }
+  function section(title,detail,tiles,style) {
+    return `<section class="award-section"><header><h3>${title}</h3><span>${detail}</span></header>
+      <div class="award-grid ${style}">${tiles}</div></section>`;
+  }
+  if (group==='HLL Records') {
+    const day = s=>fmt(s,{day:'numeric',month:'short',year:'numeric'});
+    const dates = board.baseline ? `${day(board.baseline)} – ${day(board.ratings_day)}` : '';
+    return section('Most improved',dates,[['H-Score','hscore_gain'],['Kill ELO','elo_gain'],['Places gained','rank_gain']]
+      .map(([title,key])=>card(title,leaders(key),key,'',true)).join(''),'improvements');
+  }
+  const kills = board.rows.reduce((sum,r)=>sum+r.kills,0);
+  const tiles = (board.top_weapons||[]).map((w,i)=>card(w.name,w.leaders,'kills',`#${i+1} · ${number(w.kills)} kills`));
+  const matches = card('Matches played',leaders('matches'),'matches',`${number(board.imported)} ${board.imported===1?'match':'matches'} imported`);
+  return section('Top weapons',`${number(board.weapon_kills||0)} of ${number(kills)} kills attributed`,
+    tiles.join('')+matches,'combat-awards');
+}
+
 function playerLeaderboard() {
   const board = data.player_leaderboard;
   const groupButtons = Object.keys(boardGroups).map(key =>
@@ -111,11 +140,12 @@ function playerLeaderboard() {
   const info = `<p class="leaderboard-coverage" role="status"><strong>${escapeHTML(board.period)}</strong> · Stats imported for <strong>${board.imported} of ${board.confirmed}</strong> confirmed matches. ${board.updated_at ? `Updated ${date(board.updated_at)} at ${time(board.updated_at)} UTC.` : ''}</p>`;
   const notes = [board.stale && 'Some refreshes failed. Saved totals are included.', board.missing_links && `${board.missing_links} missing links.`,
     board.duplicate_links && `${board.duplicate_links} fixtures excluded for duplicate links.`, kind==='week' && 'Weeks close Sunday at 19:00 UK time.',
-    group==='HLL Records' && (board.ratings_day ? `Global ratings on ${board.ratings_day}. ${board.baseline?'Changes since '+board.baseline+'.':'Gains require a second snapshot.'}` : 'No HLL Records snapshot for this period.'),
+    group==='HLL Records' && escapeHTML(board.ratings_status || ''),
+    group==='HLL Records' && board.ratings_day && `Global ratings on ${board.ratings_day}. ${board.baseline?'Changes since '+board.baseline+'.':'Gains require a second snapshot.'}`,
     group==='Combat' && 'KPM uses total time played. Poster awards require three games for KPM.',
     group==='Specialists' && 'Artillery includes howitzers and the QF 25-pounder. Vehicle destruction counts all vehicle types.'].filter(Boolean);
   return heading('LEAGUE STATISTICS','Player Leaderboard','Explore confirmed matches and weekly global ratings.') + controls + info +
-    `<p class="calendar-note">${notes.join(' ')}</p><div id="board-results"></div><p class="calendar-note">Select a column to sort. Equal results share a rank. * Partial total. — No recorded value.</p>`;
+    `<p class="calendar-note">${notes.join(' ')}</p>${awardTiles(board)}<div id="board-results"></div><p class="calendar-note">Select a column to sort. Equal results share a rank. * Partial total. — No recorded value.</p>`;
 }
 
 function drawPlayers() {
@@ -146,6 +176,12 @@ function bindPlayers() {
   $('#board-search').oninput = e=>{playerQuery=e.target.value; drawPlayers();};
   document.querySelectorAll('[data-group]').forEach(b=>b.onclick=()=>{
     group=b.dataset.group; order=Object.keys(boardGroups[group])[0]; ascending=false; render();
+  });
+  document.querySelectorAll('.award-card [data-player]').forEach(b=>b.onclick=()=>{
+    playerQuery=b.dataset.player;
+    $('#board-search').value=playerQuery;
+    drawPlayers();
+    $('#board-results').scrollIntoView({block:'start'});
   });
   $('#board-results').onclick = e=>{
     const key=e.target.closest('button')?.dataset.sort;

@@ -255,3 +255,29 @@ td:last-child,.match-meta b{font:700 18px var(--condensed)}
   .player-table :is(th,td){padding:10px 8px}
   .player-table td:nth-child(2){min-width:94px;max-width:115px}
 }
+
+.award-section{margin:26px 0 32px;container-type:inline-size}
+.award-section header{display:flex;align-items:baseline;justify-content:space-between;gap:6px 15px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:9px;margin-bottom:14px;text-transform:uppercase}
+.award-section h3,.award-card h4{font:800 21px/1.1 var(--condensed);margin:0;text-transform:uppercase;overflow-wrap:anywhere}
+.award-section header span,.award-card p{font-size:11px;color:var(--muted)}
+.award-section header span{letter-spacing:.08em}
+.award-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.award-card{padding:16px;min-width:0;background:linear-gradient(120deg,#302039e6,#24182fe6);border:1px solid var(--line)}
+.award-card small{display:block;font:700 14px var(--condensed);letter-spacing:.06em;color:var(--orange);text-transform:uppercase;margin-bottom:10px}
+.award-card ol{list-style:none;padding:0;margin:14px 0 0;counter-reset:place}
+.award-card li{display:flex;align-items:center;gap:5px;border-top:1px solid var(--line);padding:7px 0;font-size:12px;counter-increment:place}
+.award-card li:last-child{padding-bottom:0}
+.combat-awards li:before{content:counter(place) ".";font-weight:600;color:var(--orange)}
+.award-card button{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:none;padding:2px 0;border:0;font:500 12px Inter,sans-serif;text-align:left}
+.award-card button:hover,.award-card button:focus-visible{color:var(--aqua);text-decoration:underline}
+.award-card strong{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+.improvements strong{color:#68e4a4}
+.improvements button{text-decoration:underline;text-underline-offset:3px}
+#board-results{scroll-margin-top:115px}
+@container (min-width:1080px){
+  .combat-awards{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+  .combat-awards .award-card{padding:13px 10px}
+  .combat-awards h4{font-size:18px}
+}
+@container (max-width:680px){.award-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.award-card{padding:12px}}
+@container (max-width:420px){.award-grid{grid-template-columns:minmax(0,1fr)}}

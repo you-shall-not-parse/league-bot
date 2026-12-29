@@ -14,7 +14,7 @@ from data_paths import data_path
 from league_config import GUILD_ID, ROUND_WINDOWS
 from league_storage import SEASON_KEY, load_state, save_state
 from league_web import ratings
-from league_web.awards import UK, period
+from league_web.awards import UK, period, sunday
 from league_web.data import public_data
 from league_web.player_stats import database, leaderboard
 
@@ -40,7 +40,7 @@ async def send_board(send, window, board, page2=True, page3=True):
             lines.append(f"Global HLL Records ratings on {board['ratings_day']}." +
                          (f" Gains since {board['baseline']}." if board["baseline"] else " Gains need two snapshots."))
         else:
-            lines.append("No ratings snapshot for this period. Historical ratings cannot be reconstructed.")
+            lines.append(board.get("ratings_status") or "No ratings snapshot for this period.")
     files = []
     try:
         for page in pages:
@@ -166,11 +166,16 @@ class LeagueDiary(commands.Cog):
         if not _admin_app_command_check(interaction) and not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message("League admins only.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
+        now = datetime.now(UK)
         try:
-            result = await self.refresh(datetime.now(UK))
+            result = await self.refresh(now)
         except Exception:
             logging.exception("HLL Records refresh failed")
             result = "Ratings refresh failed. Previous snapshots are safe. Check the bot log."
+            try:
+                result = await asyncio.to_thread(ratings.previous_attempt, database(), sunday(now.date()).isoformat())
+            except Exception:
+                logging.exception("Could not load the ratings attempt")
         await interaction.edit_original_response(content=result)
 
 

@@ -1,5 +1,6 @@
 """Import public match exports into league.db; never fetch during page requests."""
 import asyncio
+from collections import Counter, defaultdict
 from contextlib import suppress, closing
 from datetime import datetime, timezone
 import ipaddress
@@ -228,6 +229,7 @@ def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
     selected = {f["id"] for f in confirmed}
     valid = [s for s, ids in linked.items() if len(ids) == 1 and ids[0] in selected and saved.get(s, {}).get("updated_at")]
     totals = {}
+    weapons = defaultdict(Counter)
     if valid:
         with closing(sqlite3.connect(path)) as db:
             db.row_factory = sqlite3.Row
@@ -248,6 +250,8 @@ def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
                         t[k] += r[k]
                     t["matches"] += 1
                     t["best_kills"] = max(t["best_kills"], r["kills"])
+                    for weapon, count in extra.get(pid, {}).get("weapons", {}).items():
+                        weapons[weapon][pid] += count
                     for key in TOTALS:
                         value = extra.get(pid, {}).get(key)
                         if value is not None:
@@ -255,7 +259,12 @@ def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
                             t["coverage"][key] = t["coverage"].get(key, 0) + 1
     if roster_only:
         return list(totals)
-    captured, baseline = attach(path, totals, start, end)
+    top_weapons = []
+    for name, counts in sorted(weapons.items(), key=lambda item: (-item[1].total(), item[0]))[:5]:
+        leaders = sorted(counts, key=lambda pid: (-counts[pid], totals[pid]["name"].casefold(), pid))[:5]
+        top_weapons.append(dict(name=name, kills=counts.total(), leaders=[
+            dict(name=totals[pid]["name"], kills=counts[pid]) for pid in leaders]))
+    captured, baseline, status = attach(path, totals, start, end)
     rows = sorted(totals.values(), key=lambda r: (-r['kills'], r['name'].casefold()))
     last_kills, rank = None, 0
     for i, r in enumerate(rows, 1):
@@ -266,6 +275,7 @@ def leaderboard(data_dir, fixtures, period=None, *, roster_only=False):
                  kills_per_match=round(r['kills']/r['matches'], 1))
         r["kills_per_minute"] = r["kills"] * 60 / r["seconds"] if r["seconds"] else None
     return dict(rows=rows, ratings_day=captured, baseline=baseline, confirmed=len(confirmed), imported=len(valid),
+                ratings_status=status, top_weapons=top_weapons, weapon_kills=sum(c.total() for c in weapons.values()),
                 missing_links=sum(not f.get('stats_url') for f in confirmed),
                 duplicate_links=sum(len(selected.intersection(ids)) for ids in linked.values() if len(ids) > 1),
                 stale=sum(bool(saved[s]['error']) for s in valid),

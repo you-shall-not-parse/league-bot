@@ -16,6 +16,7 @@ import fixture_store
 from league_storage import load_scoreboard, save_scoreboard, connect
 from league_config import CLAN_ROLE_IDS
 from league_web.server import create_app
+from league_web import ratings
 from league_web.player_stats import source_url, save_import
 
 
@@ -34,8 +35,18 @@ async def main():
         state["clan_stats"][str(CLAN_ROLE_IDS["OFIN"])].update(w=1, played=1, maps_for=3, maps_against=2)
         state["clan_stats"][str(CLAN_ROLE_IDS["KRTS"])].update(l=1, played=1, maps_for=2, maps_against=3)
         save_scoreboard(identifier, state)
-        save_import(Path(directory) / 'league.db', source_url('https://stats.example.com/games/1012'),
-                    [('player-one', '<Test Player>', 109, 27, 5012), ('player-two', 'Second Player', 77, 0, 5012)])
+        path = Path(directory) / 'league.db'
+        players = [(f'{i:032x}', name, 109-i*10, 27, 5012)
+                   for i, name in enumerate(['<Test Player>', 'Second Player', 'Demo Charlie', 'Demo Delta', 'Demo Echo'])]
+        save_import(path, source_url('https://stats.example.com/games/1012'), players,
+                    breakdown={p[0]: {'weapons': {'M1 GARAND': 30-i, 'GEWEHR 43': 15-i, 'KARABINER 98K': 10-i,
+                                                   'MP40': 8-i, 'STG44': 6-i}} for i,p in enumerate(players)})
+        for d in (6, 13):
+            when = datetime(2026,12,d,18,45,tzinfo=timezone.utc)
+            week = when.date().isoformat()
+            ratings.claim(path, week)
+            ratings.store(path, week, when, {p[0]: dict(hscore=1200+d*(5-i), elo=900+d*(6-i),
+                                                         global_rank=4000-d*(10+i)) for i,p in enumerate(players)})
         with connect(Path(directory) / 'league.db') as db:
             db.execute("INSERT INTO seasons VALUES ('2026-s2',2,'The Allied Front','2026-07-20','2026-09-27')")
             for division, clan in [('Allied Division','HG'), ('Axis Division','7PD')]:
