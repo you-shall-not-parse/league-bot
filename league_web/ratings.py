@@ -12,6 +12,11 @@ from league_storage import SEASON_KEY, connect
 from league_web.awards import rating, sunday
 
 BALANCE_URL = "https://hllrecords.com/api/balance"
+BALANCE_HEADERS = {
+    "User-Agent": "AlliedFrontLeagueStats/1.0",
+    "Accept": "application/json",
+    "X-HLLRecords-Bot-Detection": "bypass",
+}
 
 
 async def fetch_ratings(session, ids):
@@ -23,7 +28,7 @@ async def fetch_ratings(session, ids):
         groups = {f"group{i//100}": {"unknown": batch[i:i+100], "allies": [], "axis": []}
                   for i in range(0, len(batch), 100)}
         async with session.post(BALANCE_URL, json={"rosters": groups}, allow_redirects=False,
-                                headers={"User-Agent": "AlliedFrontLeagueStats/1.0", "Accept": "application/json"}) as response:
+                                headers=BALANCE_HEADERS) as response:
             if response.status != 200:
                 raise ValueError(f"HLL Records returned HTTP {response.status}")
             payload = await response.json()

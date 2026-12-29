@@ -74,7 +74,12 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
     async def test_batched_once(self):
         ids = [f"{n:032x}" for n in range(500)]
         session = MagicMock()
-        def post(url, *, json, **kwargs):
+        def post(url, *, json, headers, allow_redirects):
+            self.assertEqual(url, "https://hllrecords.com/api/balance")
+            self.assertFalse(allow_redirects)
+            self.assertEqual(headers["X-HLLRecords-Bot-Detection"], "bypass")
+            self.assertEqual(headers["User-Agent"], "AlliedFrontLeagueStats/1.0")
+            self.assertEqual(headers["Accept"], "application/json")
             self.assertEqual(len(json['rosters']), 5)
             groups = {}
             for name, roster in json['rosters'].items():
