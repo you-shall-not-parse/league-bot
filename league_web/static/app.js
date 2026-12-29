@@ -134,7 +134,17 @@ function renderBody() {
   bindCalendar();
 }
 
+function showArtwork() {
+  const section = view();
+  const hero = $('.hero');
+  if (hero.dataset.section === section) return;
+  hero.dataset.section = section;
+  $('.season-art').src = `/assets/season4/${section}.webp`;
+}
+showArtwork();
+
 function render() {
+  showArtwork();
   const current = view();
   document.querySelectorAll('.tabs a').forEach(a=>{const active = a.hash===`#${current}`;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   if (!data) return;

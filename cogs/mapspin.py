@@ -10,7 +10,12 @@ from league_storage import SEASON_KEY, load_state, save_state
 
 DRAW_PATH = data_path(f"round_maps_{SEASON_KEY}")
 MAP_DIR = Path(__file__).resolve().parents[1] / "data" / "maps"
-FONT = Path(__file__).with_name("scoreboard_font.ttf")
+FONT_DIR = Path(__file__).resolve().parents[1] / "league_web" / "static" / "fonts"
+PINK = "#FF4785"
+PEACH = "#FFAA70"
+AQUA = "#36DDE0"
+CREAM = "#FFF1DF"
+PURPLE = "#160F24"
 FRAME_MS = (100, 100, 120, 140, 160, 200, 250, 330, 440, 600, 850, 1200)
 # War diary objectives, in sector order.
 MIDPOINTS_BY_MAP: dict[str, tuple[str, str, str]] = {
@@ -73,25 +78,35 @@ def image_path(name: str) -> Path:
 
 
 def _frames(names: list[str], heading: str, map_name: str | None = None) -> list[Image.Image]:
-    size = 42
-    title = ImageFont.truetype(str(FONT), size)
-    while max(title.getlength(name.upper()) for name in names) > 596:
-        size -= 2
-        title = ImageFont.truetype(str(FONT), size)
-    label = ImageFont.truetype(str(FONT), 19)
+    title = ImageFont.truetype(str(FONT_DIR / "Bangers-Regular.ttf"), 58)
+    while max(title.getbbox(name.upper())[2] for name in names) > 586:
+        title = title.font_variant(size=title.size - 2)
+    label = ImageFont.truetype(str(FONT_DIR / "BarlowCondensed-Bold.ttf"), 21)
+    caption = ImageFont.truetype(str(FONT_DIR / "Inter.ttf"), 14)
     subject = "MIDPOINT" if map_name else "MAP"
+    gradient = ImageOps.colorize(Image.linear_gradient("L").rotate(90), PINK, PEACH)
     frames = []
     for index, name in enumerate(names):
-        selected = index == len(FRAME_MS)
+        selected = index == len(names) - 1
         with Image.open(image_path(map_name or name)) as source:
             frame = ImageOps.fit(source.convert("RGB"), (640, 360))
         pen = ImageDraw.Draw(frame, "RGBA")
-        gold = "#ffcf77"
-        pen.rectangle((0, 260, 640, 360), fill=(9, 16, 22, 225))
-        pen.rectangle((0, 260, 640, 263), fill=gold)
+        pen.polygon([(0, 0), (206, 0), (188, 42), (0, 42)], fill=PURPLE)
+        pen.polygon([(206, 0), (214, 0), (196, 42), (188, 42)], fill=PINK)
+        pen.text((18, 20), "THE ALLIED FRONT", font=label, fill=CREAM, anchor="lm")
+        pen.rectangle((0, 246, 640, 360), fill=(22, 15, 36, 239))
+        pen.rectangle((0, 246, 640, 249), fill="#493052")
+        pen.rectangle((0, 246, 640 * (index + 1) // len(names), 249), fill=AQUA)
+        pen.text((23, 272), heading, font=label, fill=AQUA, anchor="lm")
         status = "SELECTED" if selected else "DRAW"
-        pen.text((22, 274), f"{heading}   /   {subject} {status}", font=label, fill=gold)
-        pen.text((21, 301), name.upper(), font=title, fill="white")
+        pen.text((616, 272), f"{subject} {status}", font=caption, fill=PEACH if selected else CREAM, anchor="rm")
+
+        text = name.upper()
+        left, top, right, bottom = title.getbbox(text)
+        mask = Image.new("L", (right - left, bottom - top))
+        ImageDraw.Draw(mask).text((-left, -top), text, font=title, fill=255)
+        pos = (23, 320 - mask.height // 2)
+        frame.paste(gradient.resize(mask.size), pos, mask)
         frames.append(frame)
     return frames
 

@@ -6,17 +6,16 @@
   <meta name="theme-color" content="#160F24">
   <meta name="description" content="The Allied Front — division standings, match results, fixtures, rulebook and trophy room.">
   <title>The Allied Front</title>
-  <link rel="icon" type="image/png" href="/assets/league-logo.png">
+  <link rel="icon" type="image/webp" href="/assets/season4/trophy-room.webp">
   <link rel="stylesheet" href="/assets/fonts/fonts.css">
-  <link rel="preload" href="/assets/commander.webp" as="image">
-  <link rel="stylesheet" href="/assets/app.css?v=vice-1">
-  <script defer src="/assets/app.js?v=vice-1"></script>
+  <link rel="stylesheet" href="/assets/app.css?v=season4-1">
+  <script defer src="/assets/app.js?v=season4-1"></script>
 </head>
 <body>
   <a class="skip" href="#content">Skip to league board</a>
   <header class="topbar">
     <button id="nav-toggle" type="button" aria-controls="hub-nav" aria-expanded="false" aria-label="Toggle league menu">&#9776;</button>
-    <a class="brand" href="#standings"><img class="league-logo" src="/assets/league-logo.png" alt="The Allied Front logo"><span>THE <b>ALLIED FRONT</b><small>HELL LET LOOSE CONSOLE COMPETITION</small></span></a>
+    <a class="brand" href="#standings"><img class="league-logo" src="/assets/season4/trophy-room.webp" alt="The Allied Front logo"><span>THE <b>ALLIED FRONT</b><small>HELL LET LOOSE CONSOLE COMPETITION</small></span></a>
     <div class="service-line"><span id="sync" role="status">Loading league data…</span><button id="refresh" type="button">Refresh ↻</button></div>
   </header>
   <button id="nav-shade" aria-label="Close menu" tabindex="-1" hidden></button>
@@ -30,7 +29,7 @@
     <a href="#leaderboard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 21v-3a4 4 0 0 1 4-4h2a4 4 0 0 1 4 4v3M9 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M3 9v6m-2-3h4"/></svg><span>Player Leaderboard</span></a>
   </nav>
   <main>
-    <section class="hero"><h1>Every match.<br><em>Every division.</em></h1></section>
+    <section class="hero"><img class="season-art" alt="" fetchpriority="high"><h1>Every match.<br><em>Every division.</em></h1></section>
     <div id="error" class="error" role="alert" hidden></div>
     <div id="content" tabindex="-1"><p class="empty">Receiving the latest league report…</p></div>
     <noscript><p class="empty">Enable JavaScript to view standings, results and fixtures.</p></noscript>

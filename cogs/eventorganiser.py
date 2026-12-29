@@ -2285,7 +2285,7 @@ async def _publish_midpoints(client: discord.Client, round_no: int) -> str:
 			skipped += 1
 			continue
 		mid = random.choice(MIDPOINTS_BY_MAP[name])
-		embed = discord.Embed(title=f"Round {round_no} • {name}", colour=0xFFCF77)
+		embed = discord.Embed(title=f"Round {round_no} • {name}", colour=discord.Colour.from_str(mapspin.AQUA))
 		embed.add_field(name="Midpoint", value=f"**{mid}**")
 		try:
 			await thread.send(embed=embed)

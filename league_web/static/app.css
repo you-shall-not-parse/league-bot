@@ -20,7 +20,7 @@ button:hover,select:hover,input:hover{border-color:var(--aqua)}
 .brand{display:flex;align-items:center;gap:12px;margin-right:auto;text-decoration:none;color:var(--ink);font:800 26px/1 var(--condensed);letter-spacing:.055em}
 .brand b,footer b{color:var(--pink)}
 .brand small{display:block;margin-top:6px;font:500 9px/1.2 Inter,sans-serif;letter-spacing:.1em;color:var(--muted)}
-.league-logo{width:55px;height:55px;object-fit:contain}
+.league-logo{width:68px;height:52px;object-fit:cover;border-radius:3px}
 .service-line{display:flex;align-items:center;gap:18px;color:var(--muted);font-size:12px}
 #sync:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:#ffc665;margin-right:8px}
 #sync[data-state=live]:before{background:#58e5a0}
@@ -38,9 +38,19 @@ button:hover,select:hover,input:hover{border-color:var(--aqua)}
 @media(max-width:1080px){.nav-open{overflow:hidden}}
 @media(prefers-reduced-motion:reduce){.tabs{transition:none}}
 main{position:relative;isolation:isolate;padding:0 var(--pad)}
-main:before{content:"";position:absolute;z-index:-1;inset:0 0 auto;height:clamp(460px,50vw,860px);background:linear-gradient(0deg,var(--bg) 1%,#160f24f5 27%,transparent 63%),linear-gradient(90deg,#160f24a6,transparent 65%),url(commander.webp) right top/100% auto no-repeat}
-.hero{min-height:clamp(270px,25vw,460px);display:flex;align-items:center;overflow:hidden}
-h1,h2,.trophy-card h3{margin:0;font:400 clamp(56px,6.1vw,112px)/.99 Bangers,Impact,sans-serif;letter-spacing:.028em}
+.hero{
+  position:relative;isolation:isolate;margin-inline:calc(-1 * var(--pad));padding-inline:var(--pad);
+  min-height:clamp(300px,29vw,530px);display:flex;align-items:center;overflow:hidden;
+  background:radial-gradient(ellipse at 32% 20%,#67174d,transparent 65%),var(--bg);
+}
+.season-art{position:absolute;inset:0 0 0 auto;z-index:-2;width:68%;height:100%;object-fit:cover;object-position:50% 16%}
+.hero:after{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(0deg,var(--bg),transparent 24%),linear-gradient(90deg,#160f24 0%,#401338 32%,transparent 55%)}
+.hero[data-section="standings"] .season-art{width:62%;object-position:50% 35%}
+.hero[data-section="standings"]:after{background:linear-gradient(0deg,var(--bg),transparent 22%),linear-gradient(90deg,#160f24,#491443 38%,transparent 53%)}
+.hero[data-section="trophy-room"] .season-art{object-fit:contain;width:58%;mask-image:linear-gradient(90deg,transparent,#000 17% 83%,transparent)}
+.hero[data-section="leaderboard"] .season-art{width:56%;object-position:50% 12%}
+.hero[data-section="results"] .season-art{object-position:50% 4%}
+h1,h2,.trophy-card h3{margin:0;font:400 clamp(44px,5.5vw,102px)/.99 Bangers,Impact,sans-serif;letter-spacing:.028em}
 h1{transform:rotate(-3deg);padding:10px 12px 14px 2px;filter:drop-shadow(3px 5px 0 #401436)}
 h1 em,h2,.trophy-card h3{font-style:normal;background:linear-gradient(105deg,var(--pink),var(--orange));background-clip:text;color:transparent;padding-right:.08em}
 .eyebrow{margin:0;color:var(--aqua);font:700 14px var(--condensed);letter-spacing:.16em}
@@ -206,7 +216,7 @@ td:last-child,.match-meta b{font:700 18px var(--condensed)}
 @media(max-width:800px){
   .topbar{padding:0 14px;gap:10px}.brand{font-size:22px}.brand small{font-size:7px}
   .service-line{font-size:10px;gap:8px}
-  main:before{background-size:auto,auto,auto 440px}
+  h1{font-size:5.8vw}
 }
 @media(max-width:680px){
   :root{--bar:66px;--pad:14px}
@@ -215,8 +225,10 @@ td:last-child,.match-meta b{font:700 18px var(--condensed)}
   .service-line{position:static}
   #sync{position:absolute;top:100%;left:0;width:100%;text-align:center;padding:5px;background:#160f24ed}
   main{padding-top:26px}
-  main:before{top:26px;height:380px;background:linear-gradient(0deg,var(--bg) 14%,#160f24e6 30%,transparent 65%),linear-gradient(90deg,#160f2499,transparent 80%),url(commander.webp) right top/auto 330px no-repeat}
-  .hero{min-height:235px;align-items:end;padding-bottom:22px}
+  .hero{min-height:clamp(280px,74vw,360px);align-items:end;padding-bottom:12px}
+  .hero[data-section] .season-art{width:100%;height:82%;object-position:center top}
+  .hero[data-section="leaderboard"] .season-art{object-position:50% 12%}
+  .hero[data-section]:after{background:linear-gradient(0deg,var(--bg) 0% 18%,transparent 49%),linear-gradient(35deg,#160f24cf,transparent 53%)}
   h1{font-size:clamp(32px,9vw,54px)}
   .heading{align-items:start;gap:6px;margin-bottom:14px}
   .heading p:last-child,.table-note,.legend{font-size:11px}

@@ -18,6 +18,8 @@ async def main(base_url="http://127.0.0.1:7030"):
             if await page.locator('#nav-toggle').get_attribute('aria-expanded') == 'false':
                 await page.locator('#nav-toggle').click()
             await page.locator(f'.tabs a[href="#{section}"]').click()
+            await expect(page.locator('.season-art')).to_have_attribute('src', f'/assets/season4/{section}.webp')
+            await page.locator('.season-art').evaluate('img => img.decode()')
             if page.viewport_size["width"] <= 1080:
                 await expect(page.locator('#nav-toggle')).to_have_attribute('aria-expanded', 'false')
 
