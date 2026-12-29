@@ -3,7 +3,14 @@
 Keep common league constants here so multiple cogs stay in sync.
 """
 
-from datetime import date
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+LEAGUE_TIME = ZoneInfo("Europe/London")
+
+
+def draw_opens_at(round_no: int) -> datetime:
+    return datetime.combine(ROUND_WINDOWS[round_no][0] - timedelta(days=7), time.min, LEAGUE_TIME)
 
 LEAGUE_NAME = "The Allied Front"
 SEASON_NUMBER = 3

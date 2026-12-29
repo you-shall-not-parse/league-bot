@@ -11,7 +11,7 @@ from discord.ext import commands, tasks
 from cogs.league_posters import poster
 from cogs.scoreboard import LEADERBOARD_CHANNEL_ID, _admin_app_command_check
 from data_paths import data_path
-from league_config import GUILD_ID, ROUND_WINDOWS
+from league_config import GUILD_ID, ROUND_WINDOWS, SEASON_NUMBER
 from league_storage import SEASON_KEY, load_state, save_state
 from league_web import ratings
 from league_web.awards import UK, period, sunday
@@ -20,6 +20,8 @@ from league_web.player_stats import database, leaderboard
 
 CHANNEL = int(os.getenv("LEAGUE_DIARYBOARD_CHANNEL_ID") or LEADERBOARD_CHANNEL_ID)
 STATE = data_path("weekly_awards_" + SEASON_KEY)
+DUMP_CHANNEL = 1587503028532158474
+PANEL_STATE = data_path("league_poster_panel")
 
 
 def report(window=None, *, roster=False):
@@ -60,17 +62,94 @@ async def send_board(send, window, board, page2=True, page3=True):
             file.close()
 
 
+async def post_copy(interaction, window, page2=True, page3=True):
+    await interaction.response.defer(thinking=True)
+    try:
+        board = await asyncio.to_thread(report, window)
+        if not board["imported"]:
+            return await interaction.edit_original_response(content=f"No confirmed matches imported for {window[0]}.")
+        await send_board(interaction.followup.send, window, board, page2, page3)
+    except Exception:
+        logging.exception("Manual league poster failed")
+        await interaction.edit_original_response(content="Could not post the awards. Check the bot log, artwork and attachment permissions.")
+
+
+class PosterPanel(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.by_round.options = [discord.SelectOption(label=f"Round {n}", value=str(n)) for n in ROUND_WINDOWS]
+        self.busy = asyncio.Lock()
+
+    async def interaction_check(self, interaction):
+        if (interaction.guild_id == GUILD_ID and interaction.channel_id == DUMP_CHANNEL
+                and (interaction.user.guild_permissions.administrator or _admin_app_command_check(interaction))):
+            return True
+        await interaction.response.send_message("League admins only in leaderboard-dump.", ephemeral=True)
+        return False
+
+    async def generate(self, interaction, window):
+        if self.busy.locked():
+            return await interaction.response.send_message("A poster set is already rendering.", ephemeral=True)
+        async with self.busy:
+            await post_copy(interaction, window)
+
+    @discord.ui.button(label="Season posters", style=discord.ButtonStyle.primary, custom_id="league:posters:season")
+    async def season(self, interaction, button):
+        await self.generate(interaction, period(season=SEASON_NUMBER))
+
+    @discord.ui.button(label="This week", custom_id="league:posters:week")
+    async def week(self, interaction, button):
+        await self.generate(interaction, period())
+
+    @discord.ui.button(label="Last week", custom_id="league:posters:last")
+    async def last_week(self, interaction, button):
+        await self.generate(interaction, period(now=datetime.now(UK) - timedelta(days=7)))
+
+    @discord.ui.button(label="This month", custom_id="league:posters:month")
+    async def month(self, interaction, button):
+        await self.generate(interaction, period(month=datetime.now(UK).strftime("%Y-%m")))
+
+    @discord.ui.select(placeholder="Download a round’s posters", custom_id="league:posters:round", row=1)
+    async def by_round(self, interaction, select):
+        await self.generate(interaction, period(round_no=int(select.values[0])))
+
+
 class LeagueDiary(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.checked = None
         self.next_check = None
+        self.panel_lock = asyncio.Lock()
 
     async def cog_load(self):
+        self.panel = PosterPanel()
+        self.bot.add_view(self.panel)
         self.weekly.start()
 
     def cog_unload(self):
+        self.panel.stop()
         self.weekly.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        async with self.panel_lock:
+            channel = self.bot.get_channel(DUMP_CHANNEL) or await self.bot.fetch_channel(DUMP_CHANNEL)
+            if channel.guild.id != GUILD_ID:
+                raise ValueError("Leaderboard dump is outside the league guild")
+            embed = discord.Embed(title=f"Season {SEASON_NUMBER} • Leaderboard downloads", colour=0x36DDE0,
+                                  description="Choose a period to post three downloadable PNGs here.\n"
+                                              "Combat • HLL Records • Specialist Awards\n"
+                                              "Uses saved stats and leaves the Sunday post unchanged.")
+            message_id = load_state(PANEL_STATE).get("message_id")
+            if message_id:
+                try:
+                    message = await channel.fetch_message(message_id)
+                    await message.edit(embed=embed, view=self.panel)
+                    return
+                except discord.NotFound:
+                    pass
+            message = await channel.send(embed=embed, view=self.panel)
+            save_state(PANEL_STATE, {"message_id": message.id})
 
     async def refresh(self, now):
         roster = await asyncio.to_thread(report, roster=True)
@@ -138,15 +217,7 @@ class LeagueDiary(commands.Cog):
             window = period(month=month, week=week, season=season, round_no=round_no)
         except ValueError as exc:
             return await interaction.response.send_message(str(exc), ephemeral=True)
-        await interaction.response.defer()
-        try:
-            board = await asyncio.to_thread(report, window)
-            if not board["imported"]:
-                return await interaction.edit_original_response(content=f"No confirmed matches imported for {window[0]}.")
-            await send_board(interaction.followup.send, window, board, page2, page3)
-        except Exception:
-            logging.exception("Manual league poster failed")
-            await interaction.edit_original_response(content="Could not post the awards. Check the bot log, artwork and attachment permissions.")
+        await post_copy(interaction, window, page2, page3)
 
     @diaryboard.autocomplete("month")
     async def months(self, interaction: discord.Interaction, current: str):

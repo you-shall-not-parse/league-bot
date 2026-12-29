@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aiohttp.test_utils import TestServer
 from browser_league_web import main as check_browser
 import fixture_store
-from league_storage import load_scoreboard, save_scoreboard, connect
+from league_storage import load_scoreboard, save_scoreboard, connect, DRAW_NAMESPACE, draw_key, save_state
 from league_config import CLAN_ROLE_IDS
 from league_web.server import create_app
 from league_web import ratings
@@ -35,6 +35,9 @@ async def main():
         state["clan_stats"][str(CLAN_ROLE_IDS["OFIN"])].update(w=1, played=1, maps_for=3, maps_against=2)
         state["clan_stats"][str(CLAN_ROLE_IDS["KRTS"])].update(l=1, played=1, maps_for=2, maps_against=3)
         save_scoreboard(identifier, state)
+        save_state(Path(directory) / DRAW_NAMESPACE, {draw_key(1, "OFIN", "KRTS"): dict(
+            current_map="Foy", current_midpoint="WEST BEND", sides_allies="KRTS", sides_axis="OFIN",
+            server_host="OFIN", sides_decided_by="private")})
         path = Path(directory) / 'league.db'
         players = [(f'{i:032x}', name, 109-i*10, 27, 5012)
                    for i, name in enumerate(['<Test Player>', 'Second Player', 'Demo Charlie', 'Demo Delta', 'Demo Echo'])]

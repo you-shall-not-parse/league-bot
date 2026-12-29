@@ -37,30 +37,38 @@ Deploy the three PNG templates under data/Season4image and the fonts under
 league_web/static/fonts alongside the code even when LEAGUE_DATA_DIR is set.
 The printed season follows SEASON_NUMBER. No season rollover is needed for a trial.
 
-## Round map draw
+## Leaderboard downloads
 
-Run `/mapspintest` as an administrator to preview both spins in one public
-message in the current channel. It contacts no other threads. Use
-`remove_last:True` to skip the previous test winner until the bot restarts.
+On startup the bot creates or refreshes a reusable panel in leaderboard-dump
+(`1587503028532158474`). League admins can post three downloadable PNGs for
+the season, this week, last week, this month or a chosen round. The panel uses
+saved data and leaves scheduled Sunday posts and ratings requests unchanged.
+Give the bot permission to read message history, send messages, embed links
+and attach files in that channel.
 
-Both spins exclude Stalingrad, Driel, Remagen, Smolensk, Tobruk and El Alamein.
-Lake Balaton is also absent. For a new live draw, use
-`/mapspin round:2 remove_last:True` to skip the last live winner for that spin.
-Use `/mapspinreset round:1 confirm:True` to clear one round before redrawing.
-Earlier Discord announcements remain visible. The last live winner is retained
-for the optional exclusion, independently of test draws.
+## Fixture draw
 
-Administrators can run `/mapspin round:1` in the announcement channel.
-The public reel selects one map for the round across both divisions.
-Only the spinner sees the prompt to draw a separate midpoint for each
-open, unlocked league fixture thread. Test Clan fixtures are skipped.
-Choose **Not now** to keep the map and defer the midpoint draws.
+In an open fixture thread, either clan can press **Draw map, midpoint, sides
+& host** from midnight UK time seven days before the configured round starts.
+The animated draw finishes on one result image. The match calendar lists
+open fixtures while kickoff is pending. Once the date, team size and streamer
+are agreed, the Discord event also receives the result. The website calendar
+uses the same saved draw.
 
-Running the command again reopens the private prompt for the saved map.
-This covers late threads and failed deliveries while skipping successful posts.
-Draws are stored by season in the league database. Deploy the bundled
+Each fixture has its own result. The bot excludes every map drawn for either
+clan this season and prefers unused midpoint names. If no map remains, the
+draw stops. Stalingrad, Driel, Remagen, Smolensk, Tobruk, El Alamein and Lake
+Balaton are outside the pool. Deploy the bundled
 [daytime images](https://github.com/MarechJ/hll_rcon_tool/tree/master/assets/hll/images/maps)
 in `data/maps` alongside the code even when using a separate `LEAGUE_DATA_DIR`.
+
+Administrators can use the following commands.
+
+- `/mapspintest` previews the animation in the current channel without saving a draw.
+- `/mapspin` runs the live draw in the current fixture thread under the same time lock.
+  Both commands accept `remove_last:True` to skip the last winner of that type.
+- `/mapspinreset confirm:True` clears only this fixture's draw and updates the
+  calendar. Previous Discord announcements stay visible.
 
 ## Python 3.14 setup on OVH
 

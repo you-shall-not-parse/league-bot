@@ -156,6 +156,11 @@ async def main(base_url="http://127.0.0.1:7030"):
             if dated:
                 await page.locator('.calendar-event').first.click()
                 await expect(page.locator('#calendar-detail .match')).to_have_count(len(dated))
+                if dated[0].get("draw"):
+                    assert "sides_decided_by" not in dated[0]["draw"]
+                    details = page.locator('#calendar-detail .fixture-draw').first
+                    for value in ("Foy", "WEST BEND", "Allies KRTS", "Axis OFIN", "Server host OFIN"):
+                        await expect(details).to_contain_text(value)
             await page.screenshot(path=str(output / f'preview-calendar-{width}.png'), full_page=True)
         await navigate('leaderboard')
         assert await page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')

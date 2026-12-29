@@ -16,6 +16,20 @@ from data_paths import data_path
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(data_path("league.db"))
 SEASON_KEY = f"{min(s for s, _ in ROUND_WINDOWS.values()).year}-s{SEASON_NUMBER}"
+DRAW_NAMESPACE = f"fixture_draws_{SEASON_KEY}"
+
+
+def draw_key(round_no, clan_a, clan_b):
+    """Fixture identity stays stable when the other clan opens a replacement thread."""
+    from league_config import fixture_identity_name
+    a, b = sorted((fixture_identity_name(clan_a), fixture_identity_name(clan_b)))
+    return f"{round_no}:{a}:{b}"
+
+
+def read_draws(db):
+    return _state(db, DRAW_NAMESPACE)
+
+
 LEGACY_FILES = (
     "fixture_organiser_state.json", "streamer_requests_state.json", "levents_history.json",
     "levents_display_state.json", "past_events_display_state.json", "admin_fixture_board_state.json",

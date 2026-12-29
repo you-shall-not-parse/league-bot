@@ -281,3 +281,7 @@ td:last-child,.match-meta b{font:700 18px var(--condensed)}
 }
 @container (max-width:680px){.award-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.award-card{padding:12px}}
 @container (max-width:420px){.award-grid{grid-template-columns:minmax(0,1fr)}}
+.fixture-draw{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;padding-top:12px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+.fixture-draw strong{margin-right:auto;color:var(--aqua);font:700 18px var(--condensed)}
+.fixture-draw b{color:var(--ink);margin-left:3px}
+@media(max-width:680px){.fixture-draw strong{width:100%}.fixture-draw{column-gap:10px}}

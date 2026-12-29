@@ -6,7 +6,7 @@ from pathlib import Path
 from data_paths import data_path
 
 from league_config import canonical_clan_name
-from league_storage import SEASON_KEY, read_scoreboard
+from league_storage import SEASON_KEY, draw_key, read_draws, read_scoreboard
 from fixture_store import effective_status
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +27,7 @@ def public_data(data_dir=None, rulebook_path=None, *, board_period=None, fixture
         ledger = [dict(row) for row in connection.execute(
             "SELECT * FROM fixtures WHERE season_key=? ORDER BY round_no,division,clan_a", (SEASON_KEY,))]
         scoreboard = read_scoreboard(connection)
+        draws = read_draws(connection)
         season_clans = [dict(row) for row in connection.execute(
             "SELECT * FROM season_clans WHERE season_key=? ORDER BY division,name", (SEASON_KEY,))]
         archives = []
@@ -58,7 +59,9 @@ def public_data(data_dir=None, rulebook_path=None, *, board_period=None, fixture
         confirmed = status == "confirmed"
         match = matches.get(str(raw.get("score_match_id")), {})
         link = str(match.get("stats_link") or "")
+        draw = draws.get(draw_key(raw["round_no"], raw["clan_a"], raw["clan_b"]))
         fixtures.append({
+            "draw": {key: draw[key] for key in ("current_map", "current_midpoint", "sides_allies", "sides_axis", "server_host")} if draw else None,
             "id": raw["fixture_id"], "division": raw["division"], "round": raw["round_no"],
             "a": canonical_clan_name(raw["clan_a"]), "b": canonical_clan_name(raw["clan_b"]),
             "window_start": raw["window_start"], "window_end": raw["window_end"],

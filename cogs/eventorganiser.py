@@ -1,6 +1,5 @@
 import asyncio
-import os
-import random
+import logging
 import secrets
 import re
 from dataclasses import dataclass, field
@@ -15,9 +14,8 @@ from discord.ext import tasks
 from cogs.streamercalendar import maybe_post_streamer_request, maybe_remove_streamer_request
 
 from cogs import mapspin
-from cogs.mapspin import MIDPOINTS_BY_MAP
 from data_paths import data_path
-from league_storage import load_state, save_state, load_scoreboard
+from league_storage import DRAW_NAMESPACE, SEASON_KEY, draw_key, load_state, save_state, load_scoreboard
 from fixture_store import mark_thread as ledger_mark_thread
 from fixture_store import set_agreed_datetime as ledger_set_agreed_datetime
 from fixture_store import set_event_id as ledger_set_event_id
@@ -28,6 +26,9 @@ from league_config import (
 	DIVISION_CLANS,
 	DIVISION_FIXTURES_BY_ROUND,
 	ROUND_WINDOWS,
+	LEAGUE_TIME,
+	draw_opens_at,
+	fixture_identity_name,
 	STREAMER_ROLE_ID,
 	canonical_clan_name,
 )
@@ -38,12 +39,6 @@ from league_config import (
 
 GUILD_ID = 1462382487622914079
 
-# Feature toggles
-# Set these to False to disable the related controls and requirements.
-ENABLE_MAP_MIDPOINT = False
-ENABLE_SIDES = True
-
-# If ENABLE_SIDES is False (or sides aren't set), we still need a location for external events.
 EVENT_LOCATION_FALLBACK = "TBD Server"
 
 # Channel where the “Organise Fixture” embed is posted.
@@ -76,46 +71,43 @@ WEEKLY_REMINDER_ROLE_IDS: tuple[int, ...] = (
 
 
 
-MAP_POOL = mapspin.MAP_POOL
-
-# Max map+mid rerolls ("mix-ups") per clan
-REROLL_LIMIT = 3
-
-# Where we persist state
 STATE_PATH = data_path("fixture_organiser_state")
-
-OPERATION_DRAW_ASSET_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "operation_draw_assets")
-OPERATION_DRAW_FONT_PATH = os.path.join(os.path.dirname(__file__), "scoreboard_font.ttf")
-OPERATION_DRAW_CACHE_DIR = data_path("operation_draw_cache")
-OPERATION_DRAW_GIF_PATH = data_path("operation_draw_cache/operation_draw_suspense.gif")
-OPERATION_DRAW_STAGE_FILES: dict[str, str] = {
-	"prepare": "prepare_operational_orders.png.png",
-	"receive": "receiving_orders.png.png",
-	"map": "consulting_campaign_map.png.png",
-	"select": "selecting_faction.png.png",
-	"final": "final_order_blank.png.png",
-}
+DRAW_PATH = data_path(DRAW_NAMESPACE)
+LEGACY_ROUNDS = data_path(f"round_maps_{SEASON_KEY}")
+_DRAW_FIELDS = ("current_map", "current_midpoint", "sides_allies", "sides_axis", "server_host", "sides_decided_by")
+_DRAW_LOCKS: dict[str, asyncio.Lock] = {}
+_EVENT_LOCKS: dict[int, asyncio.Lock] = {}
 
 
-
-# =============================
-# Helpers
-# =============================
+def _apply_draws(state: dict) -> None:
+	# Keep a draw independent of transient thread controls and concurrent organiser edits.
+	draws = load_state(DRAW_PATH)
+	legacy = None
+	for tid, raw in state.get("threads", {}).items():
+		if not isinstance(raw, dict) or not raw.get("clan_a") or not raw.get("clan_b"):
+			continue
+		key = draw_key(raw["round_no"], raw["clan_a"], raw["clan_b"])
+		if key in draws:
+			raw.update({field: draws[key].get(field) for field in _DRAW_FIELDS})
+		elif not raw.get("current_midpoint"):
+			# Honour old public announcements, never inherit an unpublished round map.
+			if legacy is None:
+				legacy = load_state(LEGACY_ROUNDS)
+			old = legacy.get(str(raw["round_no"]), {})
+			mid = old.get("published", {}).get(tid)
+			raw.update(current_map=old.get("map") if mid else None, current_midpoint=mid)
 
 
 def _load_state() -> dict[str, Any]:
 	data = load_state(STATE_PATH)
 	data.setdefault("organiser_message", None)
 	data.setdefault("threads", {})
-	draws = load_state(mapspin.DRAW_PATH)
-	for key, raw in data["threads"].items():
-		if isinstance(raw, dict) and (draw := draws.get(str(raw.get("round_no")))):
-			raw["current_map"] = draw["map"]
-			raw["current_midpoint"] = draw["published"].get(key)
+	_apply_draws(data)
 	return data
 
 
 def _save_state(state: dict[str, Any]) -> None:
+	_apply_draws(state)
 	save_state(STATE_PATH, state)
 
 
@@ -200,50 +192,6 @@ def _team_size_valid(n: int) -> bool:
 
 def _other_clan(a: str, b: str, who: str) -> str:
 	return b if who == a else a
-
-
-def _midpoints_for_map(map_name: str) -> list[str]:
-	mids = MIDPOINTS_BY_MAP.get(map_name)
-	if not mids:
-		return []
-	if len(mids) != 3:
-		return []
-	cleaned = [x.strip() for x in mids if isinstance(x, str) and x.strip()]
-	return cleaned if len(cleaned) == 3 else []
-
-
-def _midpoints_config_issues() -> list[str]:
-	issues: list[str] = []
-	for m in MAP_POOL:
-		mids = _midpoints_for_map(m)
-		if len(mids) != 3:
-			issues.append(m)
-	return issues
-
-
-def _roll_map_and_midpoint(*, avoid: Optional[tuple[str, str]] = None) -> tuple[str, str]:
-	"""Roll a (map, midpoint) pair.
-
-	If avoid is provided and there are alternative outcomes available, it will not repeat
-	that exact (map, midpoint) pair.
-	"""
-	valid_maps = [m for m in MAP_POOL if len(_midpoints_for_map(m)) == 3]
-	if not valid_maps:
-		raise ValueError("No maps have exactly 3 configured midpoints")
-
-	# Build all possible (map, midpoint) outcomes.
-	outcomes: list[tuple[str, str]] = []
-	for map_name in valid_maps:
-		for midpoint in _midpoints_for_map(map_name):
-			outcomes.append((map_name, midpoint))
-
-	if not outcomes:
-		raise ValueError("No maps have exactly 3 configured midpoints")
-
-	if avoid is not None and len(outcomes) > 1:
-		outcomes = [x for x in outcomes if x != avoid] or outcomes
-
-	return secrets.choice(outcomes)
 
 
 @dataclass
@@ -450,35 +398,29 @@ async def _maybe_notify_streamer(
 	except Exception:
 		return
 
-async def _auto_sync_event(client: discord.Client, guild: Optional[discord.Guild], thread_id: int) -> None:
-	"""Background task: create/update the scheduled event when state changes."""
-	if guild is None:
-		return
-	state = _load_state()
-	raw = state.get("threads", {}).get(str(thread_id))
-	if not isinstance(raw, dict):
-		return
-	s = _dict_to_state(raw)
-
-	if guild.id != SCHEDULED_EVENT_GUILD_ID:
-		return
-
-	# Create event when core details are agreed; later append sides/server and flip emoji.
-	ev = await _create_or_update_scheduled_event(
-		client,
-		guild=guild,
-		s=s,
-		create_if_missing=True,
-		append_sides_if_ready=True,
-	)
-
-	await _maybe_notify_streamer(client, s, ev, guild=guild)
-	if ev is None:
-		return
-
-	state["threads"][s.key] = _state_to_dict(s)
-	_save_state(state)
-	asyncio.create_task(_refresh_thread(client, s.thread_id))
+async def _auto_sync_event(client: discord.Client, guild: Optional[discord.Guild], thread_id: int) -> bool:
+	if guild is None or guild.id != SCHEDULED_EVENT_GUILD_ID:
+		return False
+	async with _EVENT_LOCKS.setdefault(thread_id, asyncio.Lock()):
+		raw = _load_state()["threads"].get(str(thread_id))
+		if not isinstance(raw, dict):
+			return False
+		s = _dict_to_state(raw)
+		ev = await _create_or_update_scheduled_event(client, guild=guild, s=s,
+		                                            create_if_missing=True, append_sides_if_ready=True)
+		if ev is not None:
+			# Discord I/O may overlap other threads or agreements. Merge only the event ID.
+			state = _load_state()
+			current = state["threads"].get(s.key)
+			if current is not None and current.get("agreed_datetime_utc") == s.agreed_datetime_utc:
+				current["scheduled_event_id"] = ev.id
+				_save_state(state)
+			asyncio.create_task(_refresh_thread(client, s.thread_id))
+		await _maybe_notify_streamer(client, s, ev, guild=guild)
+		calendar = client.get_cog("EventDisplayCog")
+		if calendar:
+			calendar.request_events_refresh()
+		return ev is not None
 
 
 def _find_user_clan(member: discord.Member) -> Optional[str]:
@@ -544,17 +486,6 @@ def _scheduled_fixture_definition(
 	return None
 
 
-def _reroll_count_for(s: FixtureState, clan: str) -> int:
-	return s.reroll_count_a if clan == s.clan_a else s.reroll_count_b
-
-
-def _inc_reroll(s: FixtureState, clan: str) -> None:
-	if clan == s.clan_a:
-		s.reroll_count_a += 1
-	else:
-		s.reroll_count_b += 1
-
-
 def _possible_sides_outcomes(s: FixtureState) -> list[tuple[str, str, str]]:
 	return [
 		(s.clan_a, s.clan_b, s.clan_a),
@@ -564,308 +495,111 @@ def _possible_sides_outcomes(s: FixtureState) -> list[tuple[str, str, str]]:
 	]
 
 
-def _operation_draw_asset_path(stage_key: str) -> str:
-	return os.path.join(OPERATION_DRAW_ASSET_DIR, OPERATION_DRAW_STAGE_FILES[stage_key])
+def _draw_complete(s: FixtureState) -> bool:
+	return bool(s.current_map and s.current_midpoint and s.sides_allies and s.sides_axis and s.server_host)
 
 
-def _operation_draw_assets_ready() -> bool:
-	return all(os.path.exists(_operation_draw_asset_path(stage_key)) for stage_key in OPERATION_DRAW_STAGE_FILES)
+def _draw_history(s, draws, threads):
+	"""Include prior live fixtures for either clan, even when the organiser has pruned a thread."""
+	teams = {fixture_identity_name(s.clan_a), fixture_identity_name(s.clan_b)}
+	maps, mids = set(), set()
+	for raw in (*draws.values(), *threads.values()):
+		if not isinstance(raw, dict) or not raw.get("current_map") or not raw.get("current_midpoint"):
+			continue
+		pair = {fixture_identity_name(raw.get(a) or raw.get(b) or "")
+		        for a, b in (("clan_a", "sides_allies"), ("clan_b", "sides_axis"))}
+		if TEST_CLAN_NAME in pair or not teams.intersection(pair):
+			continue
+		maps.add(raw["current_map"])
+		mids.add(raw["current_midpoint"])
+	return maps, mids
 
 
-def _operation_draw_file(stage_key: str) -> discord.File:
-	path = _operation_draw_asset_path(stage_key)
-	return discord.File(path, filename=os.path.basename(path))
+def _fixture_result(s: FixtureState) -> str:
+	return (f"**{s.current_map} • {s.current_midpoint}**\n"
+	        f"Allies: {s.sides_allies}  •  Axis: {s.sides_axis}  •  Server host: {s.server_host}")
 
 
-def _ensure_operation_draw_suspense_gif() -> Optional[str]:
-	if not _operation_draw_assets_ready():
-		return None
-	if os.path.exists(OPERATION_DRAW_GIF_PATH):
-		return OPERATION_DRAW_GIF_PATH
+async def _run_draw(interaction: discord.Interaction, clan: str, *, remove_last=False, reset=False):
+	thread = interaction.channel
+	if not isinstance(thread, discord.Thread) or thread.archived or thread.locked or thread.guild.id != GUILD_ID:
+		return await interaction.response.send_message("Use an open league fixture thread.", ephemeral=True)
+	threads = _load_state()["threads"]
+	raw = threads.get(str(thread.id))
+	if not raw or raw["thread_id"] != thread.id:
+		return await interaction.response.send_message("This is not a tracked fixture thread.", ephemeral=True)
+	s = _dict_to_state(raw)
+	key = draw_key(s.round_no, s.clan_a, s.clan_b)
+	opens = draw_opens_at(s.round_no)
+	if not reset and datetime.now(LEAGUE_TIME) < opens:
+		return await interaction.response.send_message(f"The fixture draw opens <t:{int(opens.timestamp())}:F>.", ephemeral=True)
+	locks = [_DRAW_LOCKS.setdefault(fixture_identity_name(team), asyncio.Lock()) for team in (s.clan_a, s.clan_b)]
+	if locks[0] is locks[1]:
+		return await interaction.response.send_message("The fixture needs two different clans.", ephemeral=True)
+	if any(lock.locked() for lock in locks):
+		return await interaction.response.send_message("A draw involving one of these clans is already running.", ephemeral=True)
+	if reset and not any((s.current_map, s.current_midpoint, s.sides_allies, s.sides_axis, s.server_host)):
+		return await interaction.response.send_message("This fixture has no draw to reset.", ephemeral=True)
+	if _draw_complete(s) and not reset:
+		return await interaction.response.send_message(_fixture_result(s), ephemeral=True)
+	async with locks[0], locks[1]:
+		await interaction.response.defer(ephemeral=True, thinking=True)
+		if reset:
+			draws = load_state(DRAW_PATH)
+			draws[key] = {}  # Never fall back to a legacy round assignment after reset.
+			save_state(DRAW_PATH, draws)
+			_save_state(_load_state())
+			summary = "Fixture draw reset. Previous announcements remain visible."
+		else:
+			sides = ((s.sides_allies, s.sides_axis, s.server_host)
+			         if s.sides_allies and s.sides_axis and s.server_host else secrets.choice(_possible_sides_outcomes(s)))
+			fixed = (s.current_map, s.current_midpoint) if s.current_map and s.current_midpoint else None
+			draws = load_state(DRAW_PATH)
+			excluded, used_mids = _draw_history(s, draws, threads)
+			if remove_last and draws.get("_last"):
+				excluded.add(draws["_last"])
+			if not fixed and excluded.issuperset(mapspin.MAP_POOL):
+				return await interaction.edit_original_response(content="No eligible map remains for both clans. No draw was saved.")
+			try:
+				name, mid, animation, result = await asyncio.to_thread(
+					mapspin.render_fixture, f"ROUND {s.round_no}", sides, excluded, fixed, used_mids)
+				message = await thread.send(content=f"**{_fixture_title(s)}** • Drawing map, midpoint, sides and host…",
+				                            file=discord.File(animation, filename="fixture.gif"))
+			except (OSError, KeyError, discord.HTTPException):
+				logging.exception("Could not start fixture draw in %s", thread.id)
+				return await interaction.edit_original_response(content="Could not post the spin. Check images and thread permissions.")
+			# Commit before waiting for playback so a restart cannot give a second draw.
+			draws = load_state(DRAW_PATH)
+			draws[key] = dict(current_map=name, current_midpoint=mid, sides_allies=sides[0],
+			                  sides_axis=sides[1], server_host=sides[2], sides_decided_by=clan)
+			if TEST_CLAN_NAME not in sides:
+				draws["_last"] = name
+			save_state(DRAW_PATH, draws)
+			state = _load_state()
+			raw = state["threads"].get(s.key)
+			if raw is None:
+				return await interaction.edit_original_response(content="Result saved, but the organiser thread was removed.")
+			s = _dict_to_state(raw)
+			s.map_history.append(dict(by=clan, action="locked", map=name, mid=mid))
+			s.sides_history.append(dict(by=clan, action="locked", allies=sides[0], axis=sides[1], host=sides[2]))
+			state["threads"][s.key] = _state_to_dict(s)
+			_save_state(state)
+			await asyncio.sleep(mapspin.SPIN_SECONDS)
+			summary = "Fixture draw saved."
+			try:
+				await message.edit(content=f"**{_fixture_title(s)}**\n{_fixture_result(s)}",
+				                   attachments=[discord.File(result, filename="fixture.png")])
+			except discord.HTTPException:
+				logging.exception("Could not replace draw animation in %s", thread.id)
+				summary += " The final image could not be posted. The result is in the fixture controls."
 
-	from PIL import Image
-
-	stage_order = ["prepare", "receive", "map", "select"]
-	frames: list[Image.Image] = []
-	for stage_key in stage_order:
-		path = _operation_draw_asset_path(stage_key)
-		frame = Image.open(path).convert("RGBA")
-		frames.append(frame)
-
-	os.makedirs(os.path.dirname(OPERATION_DRAW_GIF_PATH), exist_ok=True)
-	frames[0].save(
-		OPERATION_DRAW_GIF_PATH,
-		save_all=True,
-		append_images=frames[1:],
-		format="GIF",
-		duration=[1200, 1400, 1600, 1800],
-		loop=0,
-		disposal=2,
-	)
-	return OPERATION_DRAW_GIF_PATH
-
-
-def _operation_draw_slug(text: str) -> str:
-	return re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_") or "unknown"
-
-
-def _operation_draw_cached_image_path(*, allies: str, axis: str, host: str) -> str:
-	file_name = f"{_operation_draw_slug(allies)}__{_operation_draw_slug(axis)}__{_operation_draw_slug(host)}.png"
-	return os.path.join(OPERATION_DRAW_CACHE_DIR, file_name)
-
-
-def _render_operation_draw_final_image(
-	*,
-	allies: str,
-	axis: str,
-	host: str,
-	preview: bool,
-	out_path: Optional[str] = None,
-) -> str:
-	from PIL import Image, ImageDraw, ImageFont
-
-	base_path = _operation_draw_asset_path("final")
-	base = Image.open(base_path).convert("RGBA")
-	draw = ImageDraw.Draw(base)
-
-	def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-		try:
-			return ImageFont.truetype(OPERATION_DRAW_FONT_PATH, size)
-		except Exception:
-			return ImageFont.load_default()
-
-	summary_font = _font(30)
-	meta_font = _font(18)
-	heading_font = _font(27)
-	paper_text_color = (56, 35, 23, 235)
-	preview_text_color = (215, 208, 194, 220)
-
-	paper_left = 432
-	paper_top = 338
-	paper_right = 730
-
-	lines = [
-		("Allies", allies),
-		("Axis", axis),
-		("Host", host),
-	]
-
-	y = paper_top + 92
-	line_gap = 50
-	for label, value in lines:
-		label_text = f"{label}:"
-		label_bbox = draw.textbbox((0, 0), label_text, font=heading_font)
-		value_bbox = draw.textbbox((0, 0), value, font=summary_font)
-		label_w = label_bbox[2] - label_bbox[0]
-		value_w = value_bbox[2] - value_bbox[0]
-		block_w = label_w + 14 + value_w
-		x = paper_left + ((paper_right - paper_left) - block_w) / 2
-		draw.text((x, y), label_text, font=heading_font, fill=paper_text_color)
-		draw.text((x + label_w + 14, y - 2), value, font=summary_font, fill=paper_text_color)
-		y += line_gap
-
-	target_path = out_path or _operation_draw_cached_image_path(allies=allies, axis=axis, host=host)
-	os.makedirs(os.path.dirname(target_path), exist_ok=True)
-	base.save(target_path, format="PNG")
-	return target_path
-
-
-def _ensure_operation_draw_final_image(*, allies: str, axis: str, host: str, preview: bool) -> str:
-	cache_path = _operation_draw_cached_image_path(allies=allies, axis=axis, host=host)
-	if os.path.exists(cache_path):
-		return cache_path
-	return _render_operation_draw_final_image(
-		allies=allies,
-		axis=axis,
-		host=host,
-		preview=preview,
-		out_path=cache_path,
-	)
-
-
-def _prebuild_operation_draw_cache() -> int:
-	if not _operation_draw_assets_ready():
-		return 0
-	os.makedirs(OPERATION_DRAW_CACHE_DIR, exist_ok=True)
-	_ensure_operation_draw_suspense_gif()
-	count = 0
-	clans = sorted(CLAN_ROLE_IDS.keys())
-	for allies in clans:
-		for axis in clans:
-			if axis == allies:
-				continue
-			for host in (allies, axis):
-				cache_path = _operation_draw_cached_image_path(allies=allies, axis=axis, host=host)
-				if os.path.exists(cache_path):
-					continue
-				_render_operation_draw_final_image(
-					allies=allies,
-					axis=axis,
-					host=host,
-					preview=False,
-					out_path=cache_path,
-				)
-				count += 1
-	return count
-
-
-def _operation_draw_embed(
-	*,
-	preview: bool,
-	image_filename: Optional[str] = None,
-	allies: Optional[str] = None,
-	axis: Optional[str] = None,
-	host: Optional[str] = None,
-	witnessed_by: Optional[str] = None,
-	final: bool = False,
-) -> discord.Embed:
-	title = "OPERATION DRAW" if not final else "OPERATION DRAW COMPLETE"
-	color = discord.Color.from_rgb(181, 129, 53) if not final else discord.Color.from_rgb(201, 86, 45)
-	embed = discord.Embed(title=title, color=color)
-
-	if final:
-		result_lines: list[str] = []
-		if allies:
-			result_lines.append(f"Allies: {allies}")
-		if axis:
-			result_lines.append(f"Axis: {axis}")
-		if host:
-			result_lines.append(f"Server host: {host}")
-		if result_lines:
-			embed.add_field(name="Result", value="\n".join(result_lines), inline=False)
-		embed.set_footer(text="Orders sealed. Result has been recorded.")
-	else:
-		embed.description = "Draw in progress"
-		embed.set_footer(text="Orders are being processed.")
-	if image_filename:
-		embed.set_image(url=f"attachment://{image_filename}")
-
-	return embed
-
-
-async def _animate_sides_spin(
-	channel: discord.abc.Messageable,
-	*,
-	thread_id: int,
-	possible: list[tuple[str, str, str]],
-	final_outcome: tuple[str, str, str],
-	witnessed_by: Optional[str] = None,
-	preview: bool = False,
-) -> None:
-	allies, axis, host = final_outcome
-	use_image_assets = _operation_draw_assets_ready()
-	suspense_file: Optional[discord.File] = None
-	suspense_filename: Optional[str] = None
-	if use_image_assets:
-		suspense_gif = await asyncio.to_thread(_ensure_operation_draw_suspense_gif)
-		if suspense_gif:
-			suspense_filename = os.path.basename(suspense_gif)
-			suspense_file = discord.File(suspense_gif, filename=suspense_filename)
-	first_embed = _operation_draw_embed(
-		preview=preview,
-		image_filename=suspense_filename,
-	)
-	if suspense_file is not None:
-		message = await channel.send(embed=first_embed, file=suspense_file)
-	else:
-		message = await channel.send(embed=first_embed)
-
-	await asyncio.sleep(6.0)
-	final_title = "Preview complete" if preview else "Final orders issued"
-	final_file: Optional[discord.File] = None
-	final_filename: Optional[str] = None
-	if use_image_assets:
-		final_path = await asyncio.to_thread(
-			_ensure_operation_draw_final_image,
-			allies=allies,
-			axis=axis,
-			host=host,
-			preview=preview,
-		)
-		final_filename = os.path.basename(final_path)
-		final_file = discord.File(final_path, filename=final_filename)
-	await message.edit(
-		embed=_operation_draw_embed(
-			preview=preview,
-			image_filename=final_filename,
-			allies=allies,
-			axis=axis,
-			host=host,
-			witnessed_by=witnessed_by,
-			final=True,
-		),
-		attachments=[final_file] if final_file is not None else [],
-	)
-
-
-async def _preview_sides_spin(interaction: discord.Interaction) -> None:
-	possible = [
-		("Team A", "Team B", "Team A"),
-		("Team A", "Team B", "Team B"),
-		("Team B", "Team A", "Team A"),
-		("Team B", "Team A", "Team B"),
-	]
-	await interaction.response.defer(ephemeral=True, thinking=True)
-	allies, axis, host = secrets.choice(possible)
-	if interaction.channel is not None:
-		await _animate_sides_spin(
-			interaction.channel,
-			thread_id=interaction.id,
-			possible=possible,
-			final_outcome=(allies, axis, host),
-			witnessed_by=interaction.user.mention,
-			preview=True,
-		)
-	await interaction.followup.send("Preview posted. This did not update any fixture.", ephemeral=True)
-
-
-async def _lock_sides_from_wheel(
-	interaction: discord.Interaction,
-	*,
-	s: FixtureState,
-	clan: str,
-) -> None:
-	possible = _possible_sides_outcomes(s)
-
-	await interaction.response.defer(ephemeral=True, thinking=True)
-	allies, axis, host = secrets.choice(possible)
-	if interaction.channel is not None:
-		try:
-			await _animate_sides_spin(
-				interaction.channel,
-				thread_id=s.thread_id,
-				possible=possible,
-				final_outcome=(allies, axis, host),
-				witnessed_by=interaction.user.mention,
-			)
-		except Exception:
-			pass
-	s.sides_allies = allies
-	s.sides_axis = axis
-	s.server_host = host
-	s.sides_decided_by = clan
-	s.proposed_sides_allies = None
-	s.proposed_sides_axis = None
-	s.proposed_sides_by = None
-	s.proposed_server_host = None
-	s.sides_history.append({"by": clan, "action": "locked", "allies": allies, "axis": axis, "host": host})
-	st = _load_state()
-	st["threads"][s.key] = _state_to_dict(s)
-	_save_state(st)
-	await interaction.followup.send("Sides/server locked from the draw result.", ephemeral=True)
-	asyncio.create_task(_refresh_thread(interaction.client, s.thread_id))
-	asyncio.create_task(_auto_sync_event(interaction.client, interaction.guild, s.thread_id))
-
-
-def _sides_reroll_count_for(s: FixtureState, clan: str) -> int:
-	return s.sides_reroll_count_a if clan == s.clan_a else s.sides_reroll_count_b
-
-
-def _inc_sides_reroll(s: FixtureState, clan: str) -> None:
-	if clan == s.clan_a:
-		s.sides_reroll_count_a += 1
-	else:
-		s.sides_reroll_count_b += 1
+		await _refresh_thread(interaction.client, thread.id)
+		synced = await _auto_sync_event(interaction.client, interaction.guild, thread.id)
+		if s.agreed_datetime_utc and s.agreed_team_size and s.agreed_streamer is not None:
+			summary += " Calendar updated." if synced else " Calendar sync failed. Check bot permissions."
+		else:
+			summary += " The calendar event will sync once date, team size and streamer are agreed."
+		await interaction.edit_original_response(content=summary)
 
 
 def _format_dt_short(dt_iso: str) -> str:
@@ -926,12 +660,6 @@ _EVENT_TITLE_COMPLETE_EMOJI = "✅"
 _EVENT_SIDES_SECTION_HEADER = "Sides/Server:"
 
 
-def _sides_server_agreed(s: FixtureState) -> bool:
-	if not ENABLE_SIDES:
-		return True
-	return bool(s.sides_allies and s.sides_axis and s.server_host)
-
-
 def _with_status_emoji(title: str, *, sides_agreed: bool) -> str:
 	"""Ensure the event title has the correct status emoji.
 
@@ -960,34 +688,34 @@ def _initial_event_description(s: FixtureState) -> str:
 		lines.append(f"Team size: {s.agreed_team_size} vs {s.agreed_team_size}")
 	if s.agreed_streamer is not None:
 		lines.append(f"Streamer: {'Yes' if s.agreed_streamer else 'No'}")
-	if s.current_map:
-		lines.append(f"Map: {s.current_map}")
-	if s.current_midpoint:
-		lines.append(f"Midpoint: {s.current_midpoint}")
 	lines.append(f"Thread: <#{s.thread_id}>")
 	return "\n".join(lines).strip()
 
 
 def _append_sides_server_section(description: Optional[str], s: FixtureState) -> str:
-	"""Append sides/server text at the end without overwriting existing content.
-
-	If the section is already present, returns the original description unchanged.
-	"""
-	current = (description or "").rstrip()
-	if not _sides_server_agreed(s):
-		return current
-	if _EVENT_SIDES_SECTION_HEADER in current:
-		return current
-	section_lines = [
-		_EVENT_SIDES_SECTION_HEADER,
-		f"Allies: {s.sides_allies}",
-		f"Axis: {s.sides_axis}",
-		f"Server host: {s.server_host} Server",
-	]
-	section = "\n".join(section_lines)
-	if not current:
-		return section
-	return current + "\n\n" + section
+	"""Replace the organiser's own draw lines while retaining event notes."""
+	lines = (description or "").splitlines()
+	kept = []
+	i = 0
+	while i < len(lines):
+		if lines[i] == _EVENT_SIDES_SECTION_HEADER and i+3 < len(lines) and all(
+			lines[i+n].startswith(prefix) for n, prefix in enumerate(("Allies: ", "Axis: ", "Server host: "), 1)
+		):
+			i += 4
+			continue
+		if lines[i].startswith("Map: ") and i+1 < len(lines) and lines[i+1].startswith("Midpoint: ") and lines[i][5:] in mapspin.MIDPOINTS_BY_MAP:
+			i += 2
+			continue
+		kept.append(lines[i])
+		i += 1
+	base = "\n".join(kept).rstrip()
+	draw = []
+	if s.current_map and s.current_midpoint:
+		draw.extend([f"Map: {s.current_map}", f"Midpoint: {s.current_midpoint}"])
+	if s.sides_allies and s.sides_axis and s.server_host:
+		draw.extend([_EVENT_SIDES_SECTION_HEADER, f"Allies: {s.sides_allies}",
+		             f"Axis: {s.sides_axis}", f"Server host: {s.server_host} Server"])
+	return "\n\n".join(part for part in (base, "\n".join(draw)) if part)
 
 
 async def _fetch_scheduled_event(guild: discord.Guild, event_id: int) -> Optional[discord.ScheduledEvent]:
@@ -1029,8 +757,8 @@ def _missing_core_agreements(s: FixtureState) -> list[str]:
 		missing.append("team size")
 	if s.agreed_streamer is None:
 		missing.append("streamer")
-	if not missing and ENABLE_SIDES and not _sides_server_agreed(s):
-		missing.append("sides/server")
+	if not missing and not _draw_complete(s) and datetime.now(LEAGUE_TIME) >= draw_opens_at(s.round_no):
+		missing.append("fixture draw (map, midpoint, sides and host)")
 	return missing
 
 
@@ -1195,6 +923,15 @@ async def _prune_expired_fixture_state(bot: commands.Bot) -> None:
 	threads = state.get("threads", {})
 	if not isinstance(threads, dict):
 		return
+	# Retain completed legacy announcements before their thread records expire.
+	draws = load_state(DRAW_PATH)
+	previous_count = len(draws)
+	for raw in threads.values():
+		if isinstance(raw, dict) and all(raw.get(field) for field in _DRAW_FIELDS[:-1]):
+			key = draw_key(raw["round_no"], raw["clan_a"], raw["clan_b"])
+			draws.setdefault(key, {field: raw.get(field) for field in _DRAW_FIELDS})
+	if len(draws) != previous_count:
+		save_state(DRAW_PATH, draws)
 	guild = bot.get_guild(SCHEDULED_EVENT_GUILD_ID)
 	now = datetime.now(timezone.utc)
 	changed = False
@@ -1236,9 +973,8 @@ async def _create_or_update_scheduled_event(
 
 	Rules:
 	- Create when datetime+team size+streamer are agreed.
-	- If sides/server are not agreed, prefix title with ❗.
-	- When sides/server become agreed, prefix title with ✅ and append sides/server at bottom.
-	- Never overwrite existing event description content.
+	- Mark pending draws with ❗ and complete draws with ✅.
+	- Keep the fixture draw in sync while retaining other event notes.
 	"""
 	if guild.id != SCHEDULED_EVENT_GUILD_ID:
 		return None
@@ -1251,12 +987,18 @@ async def _create_or_update_scheduled_event(
 	start_dt = start_dt.astimezone(timezone.utc)
 	end_dt = start_dt + timedelta(hours=2)
 
-	sides_ready = _sides_server_agreed(s)
+	sides_ready = _draw_complete(s)
 
 	# Load existing event if present.
 	ev: Optional[discord.ScheduledEvent] = None
 	if s.scheduled_event_id:
-		ev = await _fetch_scheduled_event(guild, int(s.scheduled_event_id))
+		try:
+			ev = await guild.fetch_scheduled_event(int(s.scheduled_event_id))
+		except discord.NotFound:
+			ev = None
+		except discord.HTTPException:
+			logging.exception("Cannot verify fixture event %s", s.scheduled_event_id)
+			return None
 		if ev is not None and ev.status in (discord.EventStatus.completed, discord.EventStatus.canceled):
 			ev = None
 		if ev is None:
@@ -1266,9 +1008,9 @@ async def _create_or_update_scheduled_event(
 
 	# Create if missing.
 	if ev is None and create_if_missing:
-		location = f"{s.server_host} Server" if (ENABLE_SIDES and s.server_host) else EVENT_LOCATION_FALLBACK
+		location = f"{s.server_host} Server" if s.server_host else EVENT_LOCATION_FALLBACK
 		desc = _initial_event_description(s)
-		if append_sides_if_ready and sides_ready:
+		if append_sides_if_ready:
 			desc = _append_sides_server_section(desc, s)
 		name = _with_status_emoji(_fixture_title(s), sides_agreed=sides_ready)
 		try:
@@ -1310,10 +1052,12 @@ async def _create_or_update_scheduled_event(
 	# Update title emoji always; append sides/server only when ready.
 	new_name = _with_status_emoji(ev.name or _fixture_title(s), sides_agreed=sides_ready)
 	new_desc: Optional[str] = None
-	if append_sides_if_ready and sides_ready:
+	if append_sides_if_ready:
 		new_desc = _append_sides_server_section(ev.description, s)
 	new_location: Optional[str] = None
-	if append_sides_if_ready and sides_ready and ev.entity_type == discord.EntityType.external:
+	if append_sides_if_ready and ev.entity_type == discord.EntityType.external and (
+		s.server_host or _EVENT_SIDES_SECTION_HEADER in (ev.description or "")
+	):
 		new_location = f"{s.server_host} Server" if s.server_host else EVENT_LOCATION_FALLBACK
 
 	# Only call edit if something actually changes.
@@ -1338,7 +1082,8 @@ async def _create_or_update_scheduled_event(
 				if ev2 is not None:
 					ev = ev2
 		except Exception:
-			pass
+			logging.exception("Failed to edit fixture event %s", ev.id)
+			return None
 
 	return ev
 
@@ -1367,21 +1112,13 @@ def _fixture_embed(s: FixtureState) -> discord.Embed:
 	streamer_hist = _history_lines(s.streamer_history, kind="streamer")
 	embed.add_field(name="Streamer", value=f"```\n{streamer_hist}\n```", inline=False)
 
-	# Map/midpoint (status + history)
-	if s.current_map:
-		value = s.current_map
-		if s.current_midpoint:
-			value += f" • {s.current_midpoint}"
-		embed.add_field(name="Round map", value=value, inline=False)
-	elif ENABLE_MAP_MIDPOINT:
-		rerolls_line = f"Map rerolls: {s.clan_a} {s.reroll_count_a}/{REROLL_LIMIT} • {s.clan_b} {s.reroll_count_b}/{REROLL_LIMIT}"
-		map_hist = _history_lines(s.map_history, kind="map")
-		embed.add_field(name="Map & Midpoint", value=f"```\n{rerolls_line}\n{map_hist}\n```", inline=False)
-
-	# Sides (status + history)
-	if ENABLE_SIDES:
-		sides_hist = _history_lines(s.sides_history, kind="sides")
-		embed.add_field(name="Sides", value=f"```\n{sides_hist}\n```", inline=False)
+	if _draw_complete(s):
+		embed.add_field(name="Fixture draw", value=_fixture_result(s), inline=False)
+	else:
+		if s.current_map and s.current_midpoint:
+			embed.add_field(name="Map and midpoint", value=f"{s.current_map} • {s.current_midpoint}", inline=False)
+		if s.sides_allies and s.sides_axis:
+			embed.add_field(name="Sides and host", value=f"Allies: {s.sides_allies} • Axis: {s.sides_axis} • Host: {s.server_host}", inline=False)
 
 	if s.scheduled_event_id:
 		embed.add_field(name="Discord Event", value=f"Created (ID: {s.scheduled_event_id})", inline=False)
@@ -1602,7 +1339,6 @@ class CreateThreadButton(discord.ui.Button):
 
 		s = FixtureState(
 			thread_id=thread.id,
-			current_map=mapspin.round_draw(round_no).get("map"),
 			clan_a=requester_clan,
 			clan_b=opponent_clan,
 			round_no=round_no,
@@ -1613,7 +1349,8 @@ class CreateThreadButton(discord.ui.Button):
 		state["threads"][s.key] = _state_to_dict(s)
 		_save_state(state)
 
-		control_view = FixtureThreadView(thread_id=thread.id)
+		s = _dict_to_state(state["threads"][s.key])
+		control_view = FixtureThreadView(thread_id=thread.id, drawn=_draw_complete(s), round_no=s.round_no)
 		embed = _fixture_embed(s)
 		msg = await thread.send(
 			content=f"{requester_clan} vs {opponent_clan}" + (f" - <@&{TEST_CLAN_ROLE_ID}> test fixture" if opponent_clan == TEST_CLAN_NAME else ""),
@@ -1829,33 +1566,16 @@ class TeamSizeModal(discord.ui.Modal, title="Propose Team Size"):
 
 
 class FixtureThreadView(discord.ui.View):
-	def __init__(self, thread_id: int):
+	def __init__(self, thread_id: int, *, drawn=False, round_no=None):
 		super().__init__(timeout=None)
 		self.thread_id = thread_id
-
-		# Remove disabled feature buttons from the UI.
-		# (The handlers still exist for safety, but users won't see/click the buttons.)
-		if not ENABLE_MAP_MIDPOINT:
-			try:
-				self.remove_item(self.roll_map)
-				self.remove_item(self.accept_map)
-			except Exception:
-				pass
-		if not ENABLE_SIDES:
-			try:
-				self.remove_item(self.propose_sides)
-				self.remove_item(self.accept_sides)
-			except Exception:
-				pass
-		else:
-			try:
-				self.remove_item(self.accept_sides)
-			except Exception:
-				pass
-		try:
-			self.remove_item(self.create_event)
-		except Exception:
-			pass
+		self.remove_item(self.create_event)
+		if drawn:
+			self.fixture_draw.disabled = True
+			self.fixture_draw.label = "Fixture draw locked"
+		elif round_no is not None and datetime.now(LEAGUE_TIME) < (opens := draw_opens_at(round_no)):
+			self.fixture_draw.disabled = True
+			self.fixture_draw.label = f"Fixture draw opens {opens:%d %b} at 00:00 UK"
 
 	async def _get_state(self) -> Optional[FixtureState]:
 		state = _load_state()
@@ -2021,138 +1741,13 @@ class FixtureThreadView(discord.ui.View):
 		asyncio.create_task(_refresh_thread(interaction.client, s.thread_id))
 		asyncio.create_task(_auto_sync_event(interaction.client, interaction.guild, s.thread_id))
 
-	@discord.ui.button(label="Roll / Mix-up map+mid", style=discord.ButtonStyle.primary, custom_id="fixture:map_roll")
-	async def roll_map(self, interaction: discord.Interaction, button: discord.ui.Button):
-		if not ENABLE_MAP_MIDPOINT:
-			await interaction.response.send_message("Map/midpoint is disabled by config.", ephemeral=True)
-			return
+	@discord.ui.button(label="Draw map, midpoint, sides & host", style=discord.ButtonStyle.primary, custom_id="fixture:draw")
+	async def fixture_draw(self, interaction: discord.Interaction, button: discord.ui.Button):
+		if interaction.channel_id != self.thread_id:
+			return await interaction.response.send_message("Use the controls inside this fixture's thread.", ephemeral=True)
 		res = await self._require_member(interaction)
-		if not res:
-			return
-		s, clan = res
-		if s.current_map and s.current_midpoint:
-			await interaction.response.send_message("Map/midpoint is already locked.", ephemeral=True)
-			return
-		if not MAP_POOL:
-			await interaction.response.send_message("MAP_POOL is empty.", ephemeral=True)
-			return
-		issues = _midpoints_config_issues()
-		if issues:
-			await interaction.response.send_message(
-				"Midpoint config is incomplete. Each map must have exactly 3 midpoints in MIDPOINTS_BY_MAP. Missing/invalid: "
-				+ ", ".join(issues),
-				ephemeral=True,
-			)
-			return
-		# Each clan may request up to REROLL_LIMIT mix-ups before the map is accepted/locked.
-		# The initial roll doesn't consume a reroll; subsequent mix-ups do.
-		is_first_proposal = s.proposed_map is None
-		if not is_first_proposal and _reroll_count_for(s, clan) >= REROLL_LIMIT:
-			await interaction.response.send_message("You have used all mix-ups.", ephemeral=True)
-			return
-		try:
-			avoid = None
-			if s.proposed_map and s.proposed_midpoint:
-				avoid = (s.proposed_map, s.proposed_midpoint)
-			elif s.current_map and s.current_midpoint:
-				avoid = (s.current_map, s.current_midpoint)
-			new_map, new_mid = _roll_map_and_midpoint(avoid=avoid)
-		except ValueError:
-			await interaction.response.send_message(
-				"No valid maps to roll: every map in MAP_POOL must have exactly 3 midpoints configured.",
-				ephemeral=True,
-			)
-			return
-		s.proposed_map = new_map
-		s.proposed_midpoint = new_mid
-		s.proposed_map_by = clan
-		s.last_map_roll_by = clan
-		s.map_history.append({"by": clan, "action": "proposed", "map": new_map, "mid": new_mid})
-		if not is_first_proposal:
-			_inc_reroll(s, clan)
-		st = _load_state()
-		st["threads"][s.key] = _state_to_dict(s)
-		_save_state(st)
-		await interaction.response.send_message("Map/midpoint proposal updated.", ephemeral=True)
-		asyncio.create_task(_refresh_thread(interaction.client, s.thread_id))
-
-	@discord.ui.button(label="Accept map+mid", style=discord.ButtonStyle.success, custom_id="fixture:map_accept")
-	async def accept_map(self, interaction: discord.Interaction, button: discord.ui.Button):
-		if not ENABLE_MAP_MIDPOINT:
-			await interaction.response.send_message("Map/midpoint is disabled by config.", ephemeral=True)
-			return
-		res = await self._require_member(interaction)
-		if not res:
-			return
-		s, clan = res
-		if s.current_map and s.current_midpoint:
-			await interaction.response.send_message("Map/midpoint is already locked.", ephemeral=True)
-			return
-		if not (s.proposed_map and s.proposed_midpoint and s.proposed_map_by):
-			await interaction.response.send_message("No map/midpoint proposal to accept.", ephemeral=True)
-			return
-		if clan == s.proposed_map_by:
-			await interaction.response.send_message("The other clan must accept.", ephemeral=True)
-			return
-		s.current_map = s.proposed_map
-		s.current_midpoint = s.proposed_midpoint
-		s.map_history.append({"by": clan, "action": "accepted", "map": s.current_map, "mid": s.current_midpoint})
-		s.proposed_map = None
-		s.proposed_midpoint = None
-		s.proposed_map_by = None
-		st = _load_state()
-		st["threads"][s.key] = _state_to_dict(s)
-		_save_state(st)
-		await interaction.response.send_message("Map/midpoint locked.", ephemeral=True)
-		asyncio.create_task(_refresh_thread(interaction.client, s.thread_id))
-
-	@discord.ui.button(label="Run sides/server draw", style=discord.ButtonStyle.primary, custom_id="fixture:sides_propose")
-	async def propose_sides(self, interaction: discord.Interaction, button: discord.ui.Button):
-		if not ENABLE_SIDES:
-			await interaction.response.send_message("Sides is disabled by config.", ephemeral=True)
-			return
-		res = await self._require_member(interaction)
-		if not res:
-			return
-		s, clan = res
-		if s.sides_allies or s.sides_axis:
-			await interaction.response.send_message("Sides are already locked.", ephemeral=True)
-			return
-		await _lock_sides_from_wheel(interaction, s=s, clan=clan)
-
-	@discord.ui.button(label="Accept sides", style=discord.ButtonStyle.success, custom_id="fixture:sides_accept")
-	async def accept_sides(self, interaction: discord.Interaction, button: discord.ui.Button):
-		if not ENABLE_SIDES:
-			await interaction.response.send_message("Sides is disabled by config.", ephemeral=True)
-			return
-		res = await self._require_member(interaction)
-		if not res:
-			return
-		s, clan = res
-		if s.sides_allies or s.sides_axis:
-			await interaction.response.send_message("Sides are already locked.", ephemeral=True)
-			return
-		if not (s.proposed_sides_allies and s.proposed_sides_axis and s.proposed_sides_by and s.proposed_server_host):
-			await interaction.response.send_message("No sides proposal to accept.", ephemeral=True)
-			return
-		if clan == s.proposed_sides_by:
-			await interaction.response.send_message("The other clan must accept.", ephemeral=True)
-			return
-		s.sides_allies = s.proposed_sides_allies
-		s.sides_axis = s.proposed_sides_axis
-		s.sides_decided_by = clan
-		s.server_host = s.proposed_server_host
-		s.sides_history.append({"by": clan, "action": "accepted", "allies": s.sides_allies, "axis": s.sides_axis, "host": s.server_host})
-		s.proposed_sides_allies = None
-		s.proposed_sides_axis = None
-		s.proposed_sides_by = None
-		s.proposed_server_host = None
-		st = _load_state()
-		st["threads"][s.key] = _state_to_dict(s)
-		_save_state(st)
-		await interaction.response.send_message("Sides locked.", ephemeral=True)
-		asyncio.create_task(_refresh_thread(interaction.client, s.thread_id))
-		asyncio.create_task(_auto_sync_event(interaction.client, interaction.guild, s.thread_id))
+		if res:
+			await _run_draw(interaction, res[1])
 
 	@discord.ui.button(label="Create Discord Event", style=discord.ButtonStyle.success, custom_id="fixture:event")
 	async def create_event(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2211,7 +1806,7 @@ async def _refresh_thread(client: discord.Client, thread_id: int) -> None:
 			channel = await client.fetch_channel(thread_id)  # type: ignore[assignment]
 		except Exception:
 			return
-	if not isinstance(channel, discord.Thread):
+	if not isinstance(channel, discord.Thread) or channel.archived or channel.locked:
 		return
 
 	state = _load_state()
@@ -2220,7 +1815,7 @@ async def _refresh_thread(client: discord.Client, thread_id: int) -> None:
 		return
 	s = _dict_to_state(raw)
 	embed = _fixture_embed(s)
-	view = FixtureThreadView(thread_id=thread_id)
+	view = FixtureThreadView(thread_id=thread_id, drawn=_draw_complete(s), round_no=s.round_no)
 
 	msg: Optional[discord.Message] = None
 	if s.control_message_id:
@@ -2232,8 +1827,10 @@ async def _refresh_thread(client: discord.Client, thread_id: int) -> None:
 	try:
 		if msg is None:
 			new_msg = await channel.send(embed=embed, view=view)
-			s.control_message_id = new_msg.id
-			state["threads"][s.key] = _state_to_dict(s)
+			state = _load_state()
+			if s.key not in state["threads"]:
+				return
+			state["threads"][s.key]["control_message_id"] = new_msg.id
 			_save_state(state)
 			try:
 				if hasattr(client, "add_view"):
@@ -2257,97 +1854,20 @@ async def _refresh_thread(client: discord.Client, thread_id: int) -> None:
 # =============================
 
 
-def _round_threads(round_no: int) -> list[int]:
-	return [
-		int(key) for key, raw in _load_state()["threads"].items()
-		if isinstance(raw, dict) and raw.get("round_no") == round_no
-		and TEST_CLAN_NAME not in (raw.get("clan_a"), raw.get("clan_b"))
-	]
-
-
-async def _publish_midpoints(client: discord.Client, round_no: int) -> str:
-	draw = mapspin.round_draw(round_no)
-	if not draw:
-		return "No saved map for this round."
-	name = draw["map"]
-	posted = skipped = 0
-	failed = []
-	for thread_id in _round_threads(round_no):
-		key = str(thread_id)
-		if key in draw["published"]:
-			skipped += 1
-			continue
-		thread = await _get_thread_channel(client, thread_id)
-		if thread is None:
-			failed.append(f"<#{thread_id}>")
-			continue
-		if thread.guild.id != GUILD_ID or thread.archived or thread.locked:
-			skipped += 1
-			continue
-		mid = random.choice(MIDPOINTS_BY_MAP[name])
-		embed = discord.Embed(title=f"Round {round_no} • {name}", colour=discord.Colour.from_str(mapspin.AQUA))
-		embed.add_field(name="Midpoint", value=f"**{mid}**")
-		try:
-			await thread.send(embed=embed)
-		except discord.HTTPException:
-			failed.append(thread.mention)
-			continue
-		draw["published"][key] = mid
-		mapspin.save_draw(round_no, draw)
-		posted += 1
-		await _refresh_thread(client, thread_id)
-	result = f"Round {round_no} • {name} — published to {posted} threads. Skipped {skipped} closed or already published."
-	if failed:
-		result += "\nCould not reach " + ", ".join(failed) + ". Run /mapspin again to retry."
-	return result
-
-
-class PublishMidpointsView(discord.ui.View):
-	def __init__(self, owner_id: int, round_no: int, lock: asyncio.Lock):
-		super().__init__(timeout=300)
-		self.owner_id = owner_id
-		self.round_no = round_no
-		self.lock = lock
-		self.draw_id = mapspin.round_draw(round_no).get("id")
-
-	async def interaction_check(self, interaction: discord.Interaction) -> bool:
-		return interaction.user.id == self.owner_id and interaction.user.guild_permissions.administrator
-
-	@discord.ui.button(label="Publish midpoints", style=discord.ButtonStyle.success)
-	async def publish(self, interaction: discord.Interaction, button: discord.ui.Button):
-		if self.is_finished():
-			return
-		self.stop()
-		await interaction.response.edit_message(content="Drawing midpoints for open fixtures…", view=None)
-		async with self.lock:
-			if mapspin.round_draw(self.round_no).get("id") != self.draw_id:
-				result = "This draw has been reset. Use /mapspin for the current draw."
-			else:
-				result = await _publish_midpoints(interaction.client, self.round_no)
-		await interaction.edit_original_response(content=result)
-
-	@discord.ui.button(label="Not now", style=discord.ButtonStyle.secondary)
-	async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-		if self.is_finished():
-			return
-		self.stop()
-		await interaction.response.edit_message(content="Map saved. Run /mapspin again to publish later.", view=None)
-
-
 class EventOrganiser(commands.Cog):
 	def __init__(self, bot: commands.Bot):
 		self.bot = bot
-		self._map_locks = {number: asyncio.Lock() for number in ROUND_WINDOWS}
 		self._last_preview = None
 		self._lock = asyncio.Lock()
-		self._operation_draw_cache_task: Optional[asyncio.Task] = None
 		bot.add_view(OrganiserHomeView())
 		# Note: thread views are reposted on startup; no need for full persistent registration per-thread.
 		self.cleanup_expired_fixtures.start()
+		self.unlock_draws.start()
 		self.send_fixture_reminders.start()
 
 	def cog_unload(self):
 		self.cleanup_expired_fixtures.cancel()
+		self.unlock_draws.cancel()
 		self.send_fixture_reminders.cancel()
 
 	async def clear_fixture_event_for_reorganisation(
@@ -2395,6 +1915,31 @@ class EventOrganiser(commands.Cog):
 			return True
 		return False
 
+	@commands.Cog.listener()
+	async def on_thread_join(self, thread: discord.Thread):
+		# Discord can drop archived threads from cache before the draw opens.
+		if thread.guild.id == GUILD_ID and str(thread.id) in _load_state()["threads"]:
+			await _refresh_thread(self.bot, thread.id)
+
+	@commands.Cog.listener()
+	async def on_thread_update(self, before: discord.Thread, after: discord.Thread):
+		if (before.archived or before.locked) and not (after.archived or after.locked):
+			await self.on_thread_join(after)
+
+	@tasks.loop(time=time(0, 0, tzinfo=LEAGUE_TIME))
+	async def unlock_draws(self):
+		today = datetime.now(LEAGUE_TIME).date()
+		for raw in _load_state()["threads"].values():
+			if draw_opens_at(raw["round_no"]).date() == today:
+				await _refresh_thread(self.bot, raw["thread_id"])
+		calendar = self.bot.get_cog("EventDisplayCog")
+		if calendar:
+			calendar.request_events_refresh()
+
+	@unlock_draws.before_loop
+	async def before_unlock_draws(self):
+		await self.bot.wait_until_ready()
+
 	@tasks.loop(minutes=15)
 	async def cleanup_expired_fixtures(self):
 		await _prune_expired_fixture_state(self.bot)
@@ -2434,10 +1979,6 @@ class EventOrganiser(commands.Cog):
 			await self._ensure_home_embed()
 			await self._repost_thread_controls()
 
-		if _operation_draw_assets_ready():
-			if self._operation_draw_cache_task is None or self._operation_draw_cache_task.done():
-				self._operation_draw_cache_task = asyncio.create_task(asyncio.to_thread(_prebuild_operation_draw_cache))
-
 	async def _ensure_home_embed(self) -> None:
 		channel = self.bot.get_channel(ORGANISER_EMBED_CHANNEL_ID)
 		if not isinstance(channel, discord.TextChannel):
@@ -2449,13 +1990,8 @@ class EventOrganiser(commands.Cog):
 			"- Propose team size (30-50, equal sizes)",
 			"- Propose streamer (yes/no)",
 		]
-		if ENABLE_MAP_MIDPOINT:
-			steps.append("- Roll map & midpoint (first roll is free, then each clan can reroll up to 3 times)")
-		if ENABLE_SIDES:
-			steps.append("- Decide sides and host server with a random chance!")
-		steps.append("- The Discord event auto-creates after date/time, team size, and streamer are agreed")
-		if ENABLE_SIDES:
-			steps.append("- Once sides/server are agreed they are appended to the event (❗ → ✅)")
+		steps.append("- The fixture draw opens seven days before the round. One spin locks the map, midpoint, sides and server host.")
+		steps.append("- The Discord event is created once date, team size and streamer are agreed. The draw syncs automatically.")
 
 		embed = discord.Embed(
 			title="Fixture Organiser",
@@ -2510,103 +2046,43 @@ class EventOrganiser(commands.Cog):
 	@app_commands.guilds(discord.Object(id=GUILD_ID))
 	@app_commands.guild_only()
 	@app_commands.default_permissions(administrator=True)
-	@app_commands.command(name="mapspintest", description="Preview a map and midpoint spin here without changing any fixtures")
-	@app_commands.describe(remove_last="Skip the last test winner for this spin")
+	@app_commands.command(name="mapspintest", description="Preview the full fixture draw here without saving anything")
+	@app_commands.describe(remove_last="Skip the last preview map")
 	async def mapspintest(self, interaction: discord.Interaction, remove_last: bool = False):
 		if not interaction.user.guild_permissions.administrator:
-			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
-			return
+			return await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
 		await interaction.response.defer()
-		try:
-			name, mid, animation, result = await asyncio.to_thread(mapspin.render_preview, self._last_preview if remove_last else None)
-		except OSError:
-			await interaction.edit_original_response(content="Could not load the map images or font.")
-			return
-		await interaction.edit_original_response(
-			content="**Test draw** • Map spin followed by midpoint spin",
-			attachments=[discord.File(animation, filename="test-draw.gif")],
-		)
+		raw = _load_state()["threads"].get(str(interaction.channel_id))
+		s = _dict_to_state(raw) if raw else FixtureState(0, "Team A", "Team B", 1)
+		sides = secrets.choice(_possible_sides_outcomes(s))
+		name, mid, animation, result = await asyncio.to_thread(
+			mapspin.render_fixture, "TEST", sides, {self._last_preview} if remove_last else set())
+		await interaction.edit_original_response(content="**Test fixture draw**", attachments=[discord.File(animation, filename="test.gif")])
 		self._last_preview = name
-		await asyncio.sleep((2 * sum(mapspin.FRAME_MS) + mapspin.MAP_HOLD_MS) / 1000 + 2)
+		await asyncio.sleep(mapspin.SPIN_SECONDS)
 		await interaction.edit_original_response(
-			content=f"**Test draw** • {name} • **{mid}**",
-			attachments=[discord.File(result, filename="test-result.png")],
-		)
+			content=f"**Test draw** • {name} • {mid} • Allies: {sides[0]} • Axis: {sides[1]} • Host: {sides[2]}",
+			attachments=[discord.File(result, filename="test.png")])
 
 	@app_commands.guilds(discord.Object(id=GUILD_ID))
 	@app_commands.guild_only()
 	@app_commands.default_permissions(administrator=True)
-	@app_commands.command(name="mapspin", description="Draw the round map or publish midpoints for its open fixtures")
-	@app_commands.rename(round_no="round")
-	@app_commands.choices(round_no=[app_commands.Choice(name=f"Round {n}", value=n) for n in ROUND_WINDOWS])
-	@app_commands.describe(remove_last="Exclude the last live winner from this draw, even after a round reset")
-	async def mapspin_command(self, interaction: discord.Interaction, round_no: int, remove_last: bool = False):
+	@app_commands.command(name="mapspin", description="Run the combined draw for this fixture thread")
+	@app_commands.describe(remove_last="Skip the previous live map")
+	async def mapspin_command(self, interaction: discord.Interaction, remove_last: bool = False):
 		if not interaction.user.guild_permissions.administrator:
-			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
-			return
-		lock = self._map_locks.get(round_no)
-		if lock is None or lock.locked():
-			await interaction.response.send_message("Round unavailable or draw already in progress.", ephemeral=True)
-			return
-		async with lock:
-			draw = mapspin.round_draw(round_no)
-			if not draw:
-				await interaction.response.defer()
-				try:
-					omit = mapspin.last_map() if remove_last else None
-					name, animation, result = await asyncio.to_thread(mapspin.render_spin, round_no, omit)
-				except OSError:
-					await interaction.edit_original_response(content="Could not load the map images or font. No map was drawn.")
-					return
-				await interaction.edit_original_response(
-					content=f"Round {round_no} • Drawing the map…",
-					attachments=[discord.File(animation, filename="draw.gif")],
-				)
-				draw = {"map": name, "published": {}, "id": str(interaction.id)}
-				mapspin.save_draw(round_no, draw)
-				await asyncio.sleep(sum(mapspin.FRAME_MS) / 1000 + 1)
-				await interaction.edit_original_response(
-					content=f"Round {round_no} • **{name}**",
-					attachments=[discord.File(result, filename="map.png")],
-				)
-				send = interaction.followup.send
-			else:
-				send = interaction.response.send_message
-			await send(
-				f"Round {round_no} • **{draw['map']}** is saved. Draw and publish a random midpoint "
-				"for each open fixture thread? Previously published threads will be skipped. "
-				"To redraw, use /mapspinreset first.",
-				view=PublishMidpointsView(interaction.user.id, round_no, lock), ephemeral=True,
-			)
+			return await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
+		await _run_draw(interaction, "Admin", remove_last=remove_last)
 
 	@app_commands.guilds(discord.Object(id=GUILD_ID))
 	@app_commands.guild_only()
 	@app_commands.default_permissions(administrator=True)
-	@app_commands.command(name="mapspinreset", description="Clear one round’s map and midpoint assignments so it can be drawn again")
-	@app_commands.rename(round_no="round")
-	@app_commands.choices(round_no=[app_commands.Choice(name=f"Round {n}", value=n) for n in ROUND_WINDOWS])
-	@app_commands.describe(confirm="Confirm reset. Previous announcements will remain in Discord.")
-	async def mapspinreset(self, interaction: discord.Interaction, round_no: int, confirm: bool):
-		if not interaction.user.guild_permissions.administrator:
-			await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
-			return
-		lock = self._map_locks.get(round_no)
-		if not lock or lock.locked() or not confirm or not mapspin.round_draw(round_no):
-			await interaction.response.send_message("No reset performed. Choose a saved, idle round and confirm the reset.", ephemeral=True)
-			return
-		async with lock:
-			await interaction.response.defer(ephemeral=True)
-			state = _load_state()
-			for raw in state["threads"].values():
-				if isinstance(raw, dict) and raw.get("round_no") == round_no:
-					raw.update(current_map=None, current_midpoint=None)
-			_save_state(state)
-			mapspin.reset_draw(round_no)
-			for thread_id in _round_threads(round_no):
-				thread = await _get_thread_channel(interaction.client, thread_id)
-				if thread and thread.guild.id == GUILD_ID and not thread.archived and not thread.locked:
-					await _refresh_thread(interaction.client, thread_id)
-			await interaction.edit_original_response(content=f"Round {round_no} reset. Earlier announcements remain visible. Run /mapspin to redraw.")
+	@app_commands.command(name="mapspinreset", description="Clear this fixture's map, midpoint, sides and host")
+	@app_commands.describe(confirm="Clear this draw and update the calendar. Earlier announcements will remain.")
+	async def mapspinreset(self, interaction: discord.Interaction, confirm: bool):
+		if not interaction.user.guild_permissions.administrator or not confirm:
+			return await interaction.response.send_message("An administrator must confirm the reset.", ephemeral=True)
+		await _run_draw(interaction, "Admin", reset=True)
 
 	@app_commands.guilds(discord.Object(id=GUILD_ID))
 	@app_commands.guild_only()
@@ -2787,49 +2263,6 @@ class EventOrganiser(commands.Cog):
 			),
 			ephemeral=True,
 		)
-
-	@app_commands.guilds(discord.Object(id=GUILD_ID))
-	@app_commands.guild_only()
-	@app_commands.command(name="sidesandserverdraw", description="Preview the sides/server draw or run it for a fixture thread")
-	@app_commands.describe(thread="Optional fixture thread to run the draw for; omit it to post a preview in the current channel")
-	async def sidesandserverdraw(self, interaction: discord.Interaction, thread: Optional[discord.Thread] = None):
-		if not ENABLE_SIDES:
-			await interaction.response.send_message("Sides is disabled by config.", ephemeral=True)
-			return
-		if interaction.guild is None or not isinstance(interaction.user, discord.Member):
-			await interaction.response.send_message("Server only.", ephemeral=True)
-			return
-		is_admin = interaction.user.guild_permissions.administrator
-		target_thread = thread
-		if target_thread is None:
-			channel = interaction.channel
-			if not isinstance(channel, discord.Thread):
-				await _preview_sides_spin(interaction)
-				return
-			target_thread = channel
-		elif not is_admin:
-			await interaction.response.send_message("Only administrators can target a fixture thread explicitly.", ephemeral=True)
-			return
-
-		state = _load_state()
-		raw = state.get("threads", {}).get(str(target_thread.id))
-		if not isinstance(raw, dict):
-			await interaction.response.send_message("This thread is not a tracked fixture thread.", ephemeral=True)
-			return
-
-		s = _dict_to_state(raw)
-		clan = _find_user_clan(interaction.user)
-		if clan not in (s.clan_a, s.clan_b):
-			if not is_admin:
-				await interaction.response.send_message("You are not part of this fixture.", ephemeral=True)
-				return
-			clan = interaction.user.display_name or interaction.user.name or "Admin"
-		if s.sides_allies or s.sides_axis:
-			await interaction.response.send_message("Sides are already locked.", ephemeral=True)
-			return
-
-		await _lock_sides_from_wheel(interaction, s=s, clan=clan)
-
 
 async def setup(bot: commands.Bot):
 	await bot.add_cog(EventOrganiser(bot))

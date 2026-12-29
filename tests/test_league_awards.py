@@ -120,6 +120,35 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
             with Image.open(poster(page, "Round 2", board)) as art:
                 self.assertEqual(art.size, (1122,1402) if page==3 else (1024,1536))
 
+    async def test_download_panel_restart_and_post(self):
+        bot = MagicMock()
+        channel = bot.get_channel.return_value
+        channel.guild.id = diary.GUILD_ID
+        message = SimpleNamespace(id=42, edit=AsyncMock())
+        channel.send = AsyncMock(return_value=message)
+        channel.fetch_message = AsyncMock(return_value=message)
+        with patch.object(diary, "PANEL_STATE", self.root / "panel"):
+            for _ in range(2):
+                cog = diary.LeagueDiary(bot)
+                cog.panel = diary.PosterPanel()
+                await cog.on_ready()
+        channel.send.assert_awaited_once()
+        channel.fetch_message.assert_awaited_once_with(42)
+        message.edit.assert_awaited_once()
+        self.assertTrue(cog.panel.is_persistent())
+        interaction = SimpleNamespace(channel_id=diary.DUMP_CHANNEL, guild_id=diary.GUILD_ID,
+            user=SimpleNamespace(guild_permissions=SimpleNamespace(administrator=True)),
+            response=AsyncMock(), followup=AsyncMock())
+        self.assertTrue(await cog.panel.interaction_check(interaction))
+        self.ingest()
+        with patch.object(diary, "report", return_value=self.board(round_no=2)):
+            await cog.panel.season.callback(interaction)
+        interaction.response.defer.assert_awaited_once_with(thinking=True)
+        files = interaction.followup.send.call_args.kwargs["files"]
+        self.assertEqual([f.filename for f in files], [f"allied-front-{n}.png" for n in (1,2,3)])
+        interaction.channel_id = 1
+        self.assertFalse(await cog.panel.interaction_check(interaction))
+
     async def test_sunday_once_after_restart(self):
         bot = MagicMock()
         bot.get_channel.return_value.guild.id = diary.GUILD_ID

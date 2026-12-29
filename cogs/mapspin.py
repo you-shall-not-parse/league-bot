@@ -1,14 +1,11 @@
-"""Season round draws and the public map reel."""
+"""Animated fixture draws and final result cards."""
 import random
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from data_paths import data_path
-from league_storage import SEASON_KEY, load_state, save_state
 
-DRAW_PATH = data_path(f"round_maps_{SEASON_KEY}")
 MAP_DIR = Path(__file__).resolve().parents[1] / "data" / "maps"
 FONT_DIR = Path(__file__).resolve().parents[1] / "league_web" / "static" / "fonts"
 PINK = "#FF4785"
@@ -44,32 +41,6 @@ MIDPOINTS_BY_MAP: dict[str, tuple[str, str, str]] = {
 
 EXCLUDED = {"Stalingrad", "Driel", "Remagen", "Smolensk", "Tobruk", "El Alamein"}
 MAP_POOL = [name for name in MIDPOINTS_BY_MAP if name not in EXCLUDED]
-
-
-def last_map() -> str | None:
-    draws = load_state(DRAW_PATH)
-    # Older saves only have numbered rounds.
-    latest = max((int(k) for k in draws if k.isdigit()), default=0)
-    return draws.get("_last", draws.get(str(latest), {}).get("map"))
-
-
-def reset_draw(round_no: int) -> None:
-    draws = load_state(DRAW_PATH)
-    draws.setdefault("_last", last_map())
-    draws.pop(str(round_no), None)
-    save_state(DRAW_PATH, draws)
-
-
-def round_draw(round_no: int) -> dict:
-    return load_state(DRAW_PATH).get(str(round_no), {})
-
-
-def save_draw(round_no: int, draw: dict) -> None:
-    draws = load_state(DRAW_PATH)
-    if str(round_no) not in draws:
-        draws["_last"] = draw["map"]
-    draws[str(round_no)] = draw
-    save_state(DRAW_PATH, draws)
 
 
 def image_path(name: str) -> Path:
@@ -123,25 +94,49 @@ def _encode(frames: list[Image.Image], durations: list[int]) -> tuple[BytesIO, B
     return animation, result
 
 
-def _map_reel(heading: str, omit: str | None = None) -> tuple[str, list[Image.Image]]:
-    names = random.sample([name for name in MAP_POOL if name != omit], len(FRAME_MS) + 1)
-    return names[-1], _frames(names, heading)
-
-
-def render_spin(round_no: int, omit: str | None = None) -> tuple[str, BytesIO, BytesIO]:
-    name, frames = _map_reel(f"ROUND {round_no}", omit)
-    return name, *_encode(frames, [*FRAME_MS, 2000])
-
-
 MAP_HOLD_MS = 1600
+SPIN_SECONDS = (2 * sum(FRAME_MS) + MAP_HOLD_MS) / 1000 + 2
 
 
-def render_preview(omit: str | None = None) -> tuple[str, str, BytesIO, BytesIO]:
-    """Keep both draws in one GIF so a Discord edit can't interrupt the transition."""
-    name, frames = _map_reel("TEST", omit)
+def _assignments(frame, allies, axis, host):
+    pen = ImageDraw.Draw(frame, "RGBA")
+    label = ImageFont.truetype(str(FONT_DIR / "BarlowCondensed-Bold.ttf"), 17)
+    title = ImageFont.truetype(str(FONT_DIR / "BarlowCondensed-Bold.ttf"), 32)
+    pen.rectangle((0, 172, 640, 245), fill=(22, 15, 36, 222))
+    for i, (role, clan, accent) in enumerate((
+        ("ALLIES", allies, AQUA), ("AXIS", axis, PINK), ("SERVER HOST", host, PEACH),
+    )):
+        x = 107 + i * 213
+        if i:
+            pen.line((x-107, 182, x-107, 235), fill="#805276", width=2)
+        pen.text((x, 189), role, font=label, fill=accent, anchor="mm")
+        font = title
+        while font.getlength(clan) > 192 and font.size > 12:
+            font = font.font_variant(size=font.size-2)
+        pen.text((x, 218), clan, font=font, fill=CREAM, anchor="mm")
+
+
+def render_fixture(heading: str, sides: tuple[str, str, str], excluded=(),
+                   fixed: tuple[str, str] | None = None, used_mids=()) -> tuple[str, str, BytesIO, BytesIO]:
+    """Finish on the exact frame that will replace the GIF in Discord."""
+    pool = [m for m in MAP_POOL if m not in excluded]
+    if not pool and not fixed:
+        raise ValueError("Both clans' histories leave no eligible map.")
+    name = fixed[0] if fixed else random.choice(pool)
+    # Short pools may need more than one pass. Keep the winning map uniform.
+    names = [name]
+    while len(names) <= len(FRAME_MS):
+        cycle = random.sample(pool, len(pool)) or [name]
+        if len(cycle) > 1 and cycle[0] == names[-1]:
+            cycle.reverse()
+        names.extend(cycle)
+    names = names[:len(FRAME_MS)+1][::-1]
+    frames = _frames(names, heading)
     choices = MIDPOINTS_BY_MAP[name]
-    mids = [random.choice(choices)]
+    mid = fixed[1] if fixed else random.choice([m for m in choices if m not in used_mids] or choices)
+    mids = [mid]
     for _ in FRAME_MS:
-        mids.append(random.choice([mid for mid in choices if mid != mids[-1]]))
-    frames.extend(_frames(mids, f"TEST   /   {name.upper()}", name))
-    return name, mids[-1], *_encode(frames, [*FRAME_MS, MAP_HOLD_MS, *FRAME_MS, 2000])
+        mids.append(random.choice([point for point in choices if point != mids[-1]]))
+    frames.extend(_frames(mids[::-1], f"{heading}   /   {name.upper()}", name))
+    _assignments(frames[-1], *sides)
+    return name, mid, *_encode(frames, [*FRAME_MS, MAP_HOLD_MS, *FRAME_MS, 2000])

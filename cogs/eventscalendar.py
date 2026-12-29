@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from data_paths import data_path
-from league_storage import load_state, save_state
+from league_storage import DRAW_NAMESPACE, draw_key, load_state, save_state
 from fixture_store import effective_status as ledger_effective_status
 from fixture_store import fixture_for_deleted_event as ledger_fixture_for_deleted_event
 from fixture_store import get_fixture as ledger_get_fixture
@@ -30,6 +30,7 @@ from league_config import (
     CLAN_ROLE_IDS,
     DIVISION_FIXTURES_BY_ROUND,
     ROUND_WINDOWS,
+    draw_opens_at,
     canonical_clan_name,
     format_round_window,
     UPDATE_INTERVAL_MINUTES,
@@ -1215,22 +1216,23 @@ class EventDisplayCog(commands.Cog):
             A Discord embed with event information
         """
         embed = discord.Embed(
-            title=f"📅 Organised Fixtures",
+            title="📅 Upcoming Fixtures",
             color=EMBED_COLOR,
             timestamp=datetime.now(timezone.utc)
         )
 
         now = datetime.now(timezone.utc)
-        fixtures = [fixture for fixture in list_fixture_views(now=now) if fixture["status"] == "planned"]
-        fixtures.sort(key=lambda fixture: str(fixture.get("agreed_datetime_utc") or ""))
+        fixtures = [f for f in list_fixture_views(now=now)
+                    if f["status"] == "planned" or
+                    (f["status"] in {"planning", "unorganised"} and f.get("thread_id"))]
+        fixtures.sort(key=lambda f: (f.get("agreed_datetime_utc") or "9999", f["round_no"]))
         events_by_id = {event.id: event for event in events}
 
         if not fixtures:
             embed.description = "No upcoming events scheduled."
+        draws = load_state(data_path(DRAW_NAMESPACE))
         for fixture in fixtures[:25]:
             start = self._parse_utc(fixture.get("agreed_datetime_utc"))
-            if start is None:
-                continue
             event_id = fixture.get("scheduled_event_id")
             event = events_by_id.get(int(event_id)) if event_id else None
             title = self._format_event_title(
@@ -1243,11 +1245,24 @@ class EventDisplayCog(commands.Cog):
                 ),
             )
             title_line = f"**[{title}]({event.url})**" if event is not None else f"**{title}**"
-            details = [f"**Date/Time (UTC):** <t:{int(start.timestamp())}:F>"]
+            details = [f"**Kickoff:** <t:{int(start.timestamp())}:F>" if start else "**Kickoff:** TBC"]
             if fixture.get("thread_id"):
                 details.append(f"**Organiser Thread:** <#{fixture['thread_id']}>")
-            if event is not None and event.location:
-                details.append(f"**Location:** {event.location}")
+            draw = draws.get(draw_key(fixture["round_no"], fixture["clan_a"], fixture["clan_b"]))
+            if draw:
+                details.append(f"**Map:** {draw['current_map']} • {draw['current_midpoint']}")
+                details.append(f"**Allies:** {draw['sides_allies']} • **Axis:** {draw['sides_axis']} • **Host:** {draw['server_host']}")
+            else:
+                opens = draw_opens_at(fixture["round_no"])
+                details.append(f"**Fixture draw:** opens <t:{int(opens.timestamp())}:R>" if now < opens
+                               else "**Fixture draw:** ready in the organiser thread")
+                if event is not None and event.location:
+                    details.append(f"**Location:** {event.location}")
+            # Keep a full season of open threads within Discord's 6,000 character limit.
+            if len(fixtures) > 14:
+                title = f"R{fixture['round_no']} {fixture['clan_a']} vs {fixture['clan_b']}"
+                title_line = f"[{title}]({event.url})" if event else title
+                details = [d.replace("**", "").replace("Organiser Thread: ", "") for d in details]
             embed.add_field(
                 name="\u200b",
                 value=f"\U0001f4cc {title_line}\n" + "\n".join(details),
