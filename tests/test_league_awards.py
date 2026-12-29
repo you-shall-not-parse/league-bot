@@ -145,10 +145,11 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
             response=AsyncMock(), followup=AsyncMock())
         self.assertTrue(await cog.panel.interaction_check(interaction))
         self.ingest()
+        interaction.response.is_done = MagicMock(return_value=True)
         cog.panel.season.values.append(cog.panel.season.options[0].value)
         with patch.object(diary, "report", return_value=self.board(round_no=2)):
             await cog.panel.season.callback(interaction)
-        interaction.response.defer.assert_awaited_once_with(thinking=True)
+        interaction.response.edit_message.assert_awaited_once_with(view=cog.panel)
         files = interaction.followup.send.call_args.kwargs["files"]
         self.assertEqual([f.filename for f in files], [f"allied-front-{n}.png" for n in (1,2,3)])
         interaction.channel_id = 1
@@ -165,6 +166,9 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
                 INSERT INTO seasons VALUES ('archive',1,'2026-11-01','2026-12-31');
                 CREATE TABLE fixtures(fixture_id,season_key,round_no,score_status,agreed_datetime_utc,score_confirmed_at);
                 INSERT INTO fixtures VALUES ('F1','archive',8,'confirmed',NULL,NULL);
+                INSERT INTO fixtures VALUES ('F2','archive',9,NULL,NULL,NULL);
+                INSERT INTO seasons VALUES ('older',0,'2026-01-01','2026-02-28');
+                INSERT INTO fixtures VALUES ('F3','older',3,NULL,NULL,NULL);
                 UPDATE league_exports SET season='archive';
                 UPDATE player_match_stats SET season='archive';
                 UPDATE player_stat_imports SET season='archive';
@@ -172,15 +176,45 @@ class AwardsTests(unittest.IsolatedAsyncioTestCase):
             """)
         with patch.object(diary, "database", return_value=self.db):
             panel = diary.PosterPanel(diary.poster_seasons())
+            self.assertTrue({"archive:r9", "older:r3"} <= {o.value for o in panel.by_round.options})
             for menu in panel.children:
                 value = next(o.value for o in menu.options if o.value.startswith("archive:"))
                 menu.values.append(value)
                 with patch.object(diary, "post_copy") as post:
-                    await menu.callback(MagicMock())
+                    await menu.callback(SimpleNamespace(response=AsyncMock()))
                 self.assertEqual(post.call_args.kwargs["season_key"], "archive")
                 board = diary.report(post.call_args.args[1], season_key="archive")
                 self.assertEqual(board["rows"][0]["kills"], 20)
                 self.assertEqual(board["ratings_day"], "2026-12-13")
+
+    async def test_repeat_selection_and_round_pages(self):
+        day = datetime.now(UK).date()
+        panel = diary.PosterPanel([(f"s{i}", i, day, day, range(1, 11), True) for i in range(6)])
+        interaction = SimpleNamespace(response=AsyncMock(), followup=AsyncMock())
+        with patch.object(diary, "post_copy") as post:
+            for menu in panel.children:
+                self.assertEqual(menu.min_values, 0)
+                menu.values.append(menu.options[0].value)
+                await menu.callback(interaction)
+                menu.values.clear()
+                await menu.callback(interaction)
+                menu.values.append(menu.options[0].value)
+                await menu.callback(interaction)
+            self.assertEqual(post.await_count, 6)
+            self.assertEqual(interaction.response.edit_message.await_count, 9)
+            menu = panel.by_round
+            seen = set()
+            for page in range(3):
+                self.assertLessEqual(len(menu.options), 25)
+                seen.update(o.value for o in menu.options if not o.value.startswith("page:"))
+                if page < 2:
+                    menu.values[:] = [f"page:{page+1}"]
+                    await menu.callback(interaction)
+            self.assertEqual(len(seen), 60)
+            self.assertEqual(post.await_count, 6)
+            menu.values[:] = ["page:1"]
+            await menu.callback(interaction)
+            self.assertEqual(menu.options[0].value, "s2:r4")
 
     async def test_sunday_once_after_restart(self):
         bot = MagicMock()

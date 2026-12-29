@@ -42,7 +42,10 @@ The printed season follows SEASON_NUMBER. No season rollover is needed for a tri
 On startup the bot creates or refreshes a reusable panel in leaderboard-dump
 (`1587503028532158474`). League admins can choose a season, month or round
 from any one of three dropdowns to post three downloadable PNGs. Archived
-seasons appear when they have saved exports for confirmed fixtures. The panel uses
+seasons appear in the season and month menus when they have saved exports for
+confirmed fixtures. The round menu includes every recorded round across seasons.
+Use **More rounds** to browse longer lists. Selections clear automatically so
+you can run the same report again. The panel uses
 saved data and leaves scheduled Sunday posts and ratings requests unchanged.
 Give the bot permission to read message history, send messages, embed links
 and attach files in that channel.

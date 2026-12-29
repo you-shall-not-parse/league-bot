@@ -27,24 +27,29 @@ PANEL_STATE = data_path("league_poster_panel")
 
 
 def poster_seasons():
-    """Include archived seasons only when they have saved match exports."""
+    """List all recorded rounds, including fixtures still waiting for stats."""
     active = (SEASON_KEY, SEASON_NUMBER, min(a for a, _ in ROUND_WINDOWS.values()),
-              max(b for _, b in ROUND_WINDOWS.values()), sorted(ROUND_WINDOWS))
+              max(b for _, b in ROUND_WINDOWS.values()), sorted(ROUND_WINDOWS), True)
     seasons = [active]
     path = database()
     if not path.exists():
         return seasons
     with closing(sqlite3.connect(path)) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if {"seasons", "fixtures", "league_exports"} <= tables:
+        if {"seasons", "fixtures"} <= tables:
+            imported = set()
+            if "league_exports" in tables:
+                imported = {row[0] for row in db.execute("""
+                    SELECT DISTINCT e.season FROM league_exports e JOIN fixtures f
+                    ON e.season=f.season_key AND e.fixture_id=f.fixture_id
+                    WHERE f.score_status='confirmed'""")}
             for key, number, start, end, rounds in db.execute("""
                     SELECT s.season_key, s.number, s.starts_on, s.ends_on, GROUP_CONCAT(DISTINCT f.round_no)
                     FROM seasons s JOIN fixtures f ON f.season_key=s.season_key
-                    JOIN league_exports e ON e.season=s.season_key AND e.fixture_id=f.fixture_id
-                    WHERE s.season_key<>? AND f.score_status='confirmed'
-                    GROUP BY s.season_key ORDER BY s.starts_on DESC LIMIT 24""", (SEASON_KEY,)):
+                    WHERE s.season_key<>?
+                    GROUP BY s.season_key ORDER BY s.starts_on DESC""", (SEASON_KEY,)):
                 seasons.append((key, number, date.fromisoformat(start), date.fromisoformat(end),
-                                sorted(map(int, rounds.split(",")))))
+                                sorted(map(int, rounds.split(","))), key in imported))
     return seasons
 
 
@@ -95,16 +100,25 @@ async def send_board(send, window, board, page2=True, page3=True):
 
 
 async def post_copy(interaction, window, page2=True, page3=True, *, season_key=SEASON_KEY, number=SEASON_NUMBER):
-    await interaction.response.defer(thinking=True)
+    # Panel interactions already acknowledged the selection by resetting the menus.
+    panel = interaction.response.is_done()
+    if not panel:
+        await interaction.response.defer(thinking=True)
+
+    async def notify(content):
+        if panel:
+            return await interaction.followup.send(content, ephemeral=True)
+        return await interaction.edit_original_response(content=content)
+
     try:
         board = await asyncio.to_thread(report, window, season_key=season_key)
         board["season_number"] = number
         if not board["imported"]:
-            return await interaction.edit_original_response(content=f"No confirmed matches imported for {window[0]}.")
+            return await notify(f"No confirmed matches imported for {window[0]}.")
         await send_board(interaction.followup.send, window, board, page2, page3)
     except Exception:
         logging.exception("Manual league poster failed")
-        await interaction.edit_original_response(content="Could not post the awards. Check the bot log, artwork and attachment permissions.")
+        await notify("Could not post the awards. Check the bot log, artwork and attachment permissions.")
 
 
 class PosterPanel(discord.ui.View):
@@ -112,23 +126,39 @@ class PosterPanel(discord.ui.View):
         super().__init__(timeout=None)
         self.busy = asyncio.Lock()
         self.choices = {}
+        self.round_options = []
 
         def add(menu, value, label, window):
             if len(menu.options) < 25:
                 menu.add_option(label=label, value=value)
                 self.choices[value] = (key, number, window)
 
-        for key, number, start, end, rounds in seasons:
+        for key, number, start, end, rounds, available in seasons:
             title = f"Season {number}"
+            for n in rounds:
+                label = f"Round {n} · {title}"
+                value = f"{key}:r{n}"
+                self.round_options.append(discord.SelectOption(label=label, value=value))
+                self.choices[value] = (key, number, (label, None, None, n))
+            if not available:
+                continue
             add(self.season, f"{key}:season", title, (title, None, None, None))
             month = end.replace(day=1)
             while month >= start.replace(day=1) and len(self.month.options) < 25:
                 add(self.month, f"{key}:{month:%Y-%m}", f"{month:%B %Y} · {title}",
                     period(month=month.strftime("%Y-%m")))
                 month = (month - timedelta(days=1)).replace(day=1)
-            for n in rounds:
-                label = f"Round {n} · {title}"
-                add(self.by_round, f"{key}:r{n}", label, (label, None, None, n))
+        self.show_rounds(0)
+
+    def show_rounds(self, page):
+        # Reserve space for navigation only once the list exceeds Discord's limit.
+        size = 23 if len(self.round_options) > 25 else 25
+        start = page * size
+        self.by_round.options = self.round_options[start:start + size]
+        if page:
+            self.by_round.add_option(label="Previous rounds", value=f"page:{page-1}")
+        if start + size < len(self.round_options):
+            self.by_round.add_option(label="More rounds", value=f"page:{page+1}")
 
     async def interaction_check(self, interaction):
         if (interaction.guild_id == GUILD_ID and interaction.channel_id == DUMP_CHANNEL
@@ -138,24 +168,32 @@ class PosterPanel(discord.ui.View):
         return False
 
     async def generate(self, interaction, select):
-        choice = self.choices.get(select.values[0])
+        value = select.values[0] if select.values else None
+        if value and value.startswith("page:"):
+            self.show_rounds(int(value.split(":")[1]))
+            return await interaction.response.edit_message(view=self)
+        busy = self.busy.locked()
+        await interaction.response.edit_message(view=self)
+        if not value:
+            return
+        choice = self.choices.get(value)
         if not choice:
-            return await interaction.response.send_message("That period is no longer available.", ephemeral=True)
+            return await interaction.followup.send("That period is no longer available.", ephemeral=True)
         key, number, window = choice
-        if self.busy.locked():
-            return await interaction.response.send_message("A poster set is already rendering.", ephemeral=True)
+        if busy or self.busy.locked():
+            return await interaction.followup.send("A poster set is already rendering.", ephemeral=True)
         async with self.busy:
             await post_copy(interaction, window, season_key=key, number=number)
 
-    @discord.ui.select(placeholder="Choose a season", custom_id="league:posters:season", row=0)
+    @discord.ui.select(placeholder="Choose a season", custom_id="league:posters:season", row=0, min_values=0)
     async def season(self, interaction, select):
         await self.generate(interaction, select)
 
-    @discord.ui.select(placeholder="Choose a month", custom_id="league:posters:month", row=1)
+    @discord.ui.select(placeholder="Choose a month", custom_id="league:posters:month", row=1, min_values=0)
     async def month(self, interaction, select):
         await self.generate(interaction, select)
 
-    @discord.ui.select(placeholder="Choose a round", custom_id="league:posters:round", row=2)
+    @discord.ui.select(placeholder="Choose a round", custom_id="league:posters:round", row=2, min_values=0)
     async def by_round(self, interaction, select):
         await self.generate(interaction, select)
 
